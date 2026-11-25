@@ -98,6 +98,8 @@ MUST_PILLARS = [x.strip() for x in env("MUST_PILLARS", "price,float,rvol,catalys
 # whose backtest lost money over at least STATS_MIN_TRADES trades is muted (NO TRADE). MUTE_LOSING_SETUPS=0 = show only.
 MUTE_LOSING_SETUPS = env_bool("MUTE_LOSING_SETUPS", True)
 STATS_MIN_TRADES = int(env_float("STATS_MIN_TRADES", 12))
+# Mute only a CLEAR loser: average R per trade at or below this. A breakeven record (e.g. -0.02R) is noise, not a loser.
+MUTE_BELOW_R = env_float("MUTE_BELOW_R", -0.10)
 ALERT_MARKET_EVENTS = env_bool("ALERT_MARKET_EVENTS", True)
 PUBLIC_URL = env("PUBLIC_URL").rstrip("/")         # e.g. https://desk.example.com, added as a link in alerts
 

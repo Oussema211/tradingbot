@@ -372,7 +372,7 @@ def backtest():
     print("\n  %-34s %6s %6s %9s %9s" % ("setup (· grade)", "trades", "win%", "total R", "avg R"))
     rows = sorted(by_setup.items(), key=lambda kv: -kv[1]["n"]) + [(k.replace("|", " · "), v) for k, v in sorted(by_grade.items())]
     for k, v in rows:
-        flag = "" if v["n"] < C.STATS_MIN_TRADES else "  <- muted live" if v["avg"] <= 0 else "  <- kept"
+        flag = "" if v["n"] < C.STATS_MIN_TRADES else "  <- muted live" if v["avg"] <= C.MUTE_BELOW_R else "  <- kept"
         print("  %-34s %6d %5d%% %+9.2f %+9.3f%s" % (k[:34], v["n"], round(100 * v["w"] / v["n"]), v["r"], v["avg"], flag))
     print("  (fewer than %d trades: shown on alerts as a small sample, never muted)" % C.STATS_MIN_TRADES)
     if args.save_stats:

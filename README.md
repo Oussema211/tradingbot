@@ -151,7 +151,7 @@ python replay.py --days 40 --save-stats      # last 40 trading days, each day's 
 ```
 It prints win rate and average R per setup and per setup + pillar grade, and saves `setup_stats.json`. The live bot reloads it on its own (no restart):
 - every alert shows the matching record (`📊 Backtest Micro pullback · A: 38 trades · 61% win · +0.52R avg`)
-- a setup or setup + grade that **lost money over 12+ trades is muted** (NO TRADE "muted: … lost in the backtest"). `MUTE_LOSING_SETUPS=0` shows the record without muting; `STATS_MIN_TRADES` sets the sample size.
+- a setup or setup + grade that **clearly lost money (avg -0.10R or worse, `MUTE_BELOW_R`) over 12+ trades is muted** (NO TRADE "muted: … lost in the backtest"). `MUTE_LOSING_SETUPS=0` shows the record without muting; `STATS_MIN_TRADES` sets the sample size.
 Re-run it weekly (or after any rule change) so the numbers stay current.
 
 **Fast triggers with Schwab connected:** the Schwab stream's real-time trade prints now (1) replace the IEX/Yahoo price in every scan and (2) wake the scanner the instant a print crosses an armed trigger, a stop, +1R or the target, instead of waiting for the next 3-second scan. The 5-second breakout confirmation is timed exactly too. Each BUY alert ends with `⏱ broke 09:58:13 · sent 09:58:18 (+5s) · Schwab live tape` (or `polled` without Schwab).

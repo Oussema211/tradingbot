@@ -839,7 +839,7 @@ def analyze(inp, now, window_open, mood=None):
     if gate_bad:
         real_blocks.append("fails core pillar: " + ", ".join("%s %s" % (x["name"].lower(), x["value"]) for x in gate_bad))
     bt = setup_stats(plan["setup"], PV["grade"]) if plan else None
-    if bt and not bt.get("thin") and C.MUTE_LOSING_SETUPS and bt["avg"] <= 0:
+    if bt and not bt.get("thin") and C.MUTE_LOSING_SETUPS and bt["avg"] <= C.MUTE_BELOW_R:
         real_blocks.append("muted: %s lost in the backtest (%+.2fR a trade over %d trades)" % (bt["label"], bt["avg"], bt["n"]))
     reason = None
     # confirmation: with scans every few seconds the first tick over the trigger is often a fake-out that gets slammed.
