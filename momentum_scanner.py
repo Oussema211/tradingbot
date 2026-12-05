@@ -447,7 +447,9 @@ def explain_signal(x):
         "Breakout on a volume surge": ("the breakout minute needs %s+ shares (1.5x the pullback's pace)" % "{:,}".format(pace)) if pace else
             "the breakout needs 1.5x the pullback volume",
         "Breakout holding (no rejection wick)": "price must hold in the top half of the breakout candle (no slam from the high)",
-        "Real news catalyst": "a strong headline (FDA, contract, earnings, merger...)",
+        "Real news catalyst": "a strong headline (FDA, contract, earnings, merger...): a bonus, not required",
+        "Volatile & moving up": "a stock that is really moving: up 5%+, an 8%+ range today, 1-minute candles swinging 0.5%+ and higher lows",
+        "No bad news": "no negative headline (failed trial, bankruptcy, delisting, lawsuit, earnings miss)",
         "Low float (under 20M)": "a float under 20M shares (fixed: can't change)",
         "Buyers in control (last 10 min)": "more volume on green candles than red over the last 10 minutes (1.2x+)",
         "5-minute trend up": "the 5-minute chart closing above its 9 EMA",
@@ -786,6 +788,18 @@ def analyze(inp, now, window_open, mood=None):
     ck("Liquid ($1M+ traded today)", None if dollars is None else dollars >= 1e6, True, "unknown" if dollars is None else "$%.1fM" % (dollars / 1e6))
     ck("Breakout on a volume surge", bvol, True, "yes" if bvol else "checked at the breakout")
     ck("Breakout holding (no rejection wick)", hold_ok, True, "yes" if hold_ok else "sellers slammed the breakout")
+    # volatility + direction: what makes a momentum trade work is a stock that is MOVING UP with real swings,
+    # not a perfect headline. Measured from today's candles only.
+    lod = min(b["l"] for b in bars) if bars else p
+    day_range = (hod - lod) / lod * 100 if lod else 0
+    rng10 = [b["h"] - b["l"] for b in bars[-11:-1]]
+    atr_pct = sum(rng10) / len(rng10) / p * 100 if rng10 and p else 0
+    lows = [b["l"] for b in bars]
+    higher_lows = None if len(lows) < 16 else min(lows[-8:]) > min(lows[-16:-8])
+    volatile = day_range >= 8 and atr_pct >= 0.5
+    rising = chg >= 5 and higher_lows is not False
+    ck("Volatile & moving up", volatile and rising, True, "%+.0f%% today, %.0f%% range, %.1f%% 1-min swings%s" % (
+        chg, day_range, atr_pct, "" if higher_lows is None else ", higher lows" if higher_lows else ", LOWER lows"))
     # core pillars are hard gates: a big float or an analyst note never reaches the alert feed
     gate = [x for x in PV["list"] if x["key"] in C.MUST_PILLARS]
     gate_bad = [x for x in gate if x["ok"] is False or (x["key"] == "catalyst" and x["ok"] is not True)]
@@ -793,9 +807,11 @@ def analyze(inp, now, window_open, mood=None):
         ck("Core pillars (%s)" % ", ".join(x["key"] for x in gate), not gate_bad, True,
            "all pass" if not gate_bad else ", ".join("%s %s" % (x["name"].lower(), x["value"]) for x in gate_bad))
     # KEY (2 points each)
-    # weak news is still news (1 point); no news at all costs the full 2
-    ck("Real news catalyst", kind == "strong", False, {"strong": "strong", "weak": "weak news", "dilution": "dilution", "none": "no news"}[kind],
-       1 if kind == "weak" else 2)
+    # news is a bonus, not a requirement: any headline is neutral, a strong one passes, no news at all costs 1 point
+    ck("Real news catalyst", True if kind == "strong" else None if kind == "weak" else False, False,
+       {"strong": "strong", "weak": "some news (%s)" % cat["value"], "dilution": "dilution", "none": "no news (technical move)"}[kind], 1)
+    if cat.get("red"):
+        ck("No bad news", False, False, cat["red"], 2)
     ck("Low float (under 20M)", None if fl is None else fl < 20, False, "unknown" if fl is None else "%.1fM" % fl, 2)
     ck("Buyers in control (last 10 min)", None if press is None else press >= 1.2, False, "n/a" if press is None else "%.1fx up vs down volume" % press, 2)
     ck("5-minute trend up", tf5, False, {True: "yes", False: "no", None: "not enough data"}[tf5], 2)
@@ -903,9 +919,11 @@ def analyze(inp, now, window_open, mood=None):
     elif kind == "strong":
         tip("good", "Real news catalyst", "News like this keeps buyers coming back all morning.")
     elif kind == "weak":
-        tip("warn", "Weak news", "Not a strong reason for the move. Take profits faster than usual.")
+        tip("warn", "Some news", "%s: not a top-tier catalyst. Trade the chart, take partial profits into strength." % cat["value"])
     else:
-        tip("warn", "No news", "No headline in 18 hours. Moves without a reason fade fast: quick trade only.")
+        tip("warn", "No news", "A technical move: trade the pullback, but take profits quicker than on a news runner.")
+    if cat.get("red"):
+        tip("bad", "Bad news: %s" % cat["red"], "A negative headline: bounces often get sold. Small size or skip.")
     for f in sflags:
         tip(f[0], "SEC: " + f[1], f[2])
     if vw:
@@ -1237,6 +1255,8 @@ def bars_multi(syms, tf, start):
     return res
 
 def update_bars(syms):
+    if datetime.now(NY) < today_start():
+        return      # before 04:00 NY there are no candles for today yet (asking would be "end before start", HTTP 400)
     day = today_start().date()
     if BARS_DAY[0] != day:
         BARS.clear(); BARS_DAY[0] = day

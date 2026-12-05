@@ -343,7 +343,7 @@ def catalyst_pillar(news_recent, news_all, sec, now, parse_t):
            "Weak or negative news: the move has little to stand on.")
     return dict(key="catalyst", name="Good catalyst", ok=ok, score=score, value=lab,
                 tier=kind, indicators=ind, why=why, ref="[RC] fresh news; [CH] news drift vs no-news reversal; [TS] headline words",
-                kind=kind)
+                kind=kind, red=neg[1] if neg and neg[0] == "bad" else None)
 
 
 # ------------------------------------------------------------------ all five

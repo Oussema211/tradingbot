@@ -10,7 +10,7 @@ Sending happens on a background thread with retries, so a slow channel never del
 """
 import json, time, queue, logging, threading, html, os
 import urllib.request, urllib.error
-from collections import deque
+from collections import deque, Counter
 from datetime import datetime, timedelta
 
 import config as C
@@ -207,6 +207,7 @@ class AlertManager:
             self.day, self.sent = d, set()
             self.ready_seen.clear(); self.last_by_sym.clear(); self.armed.clear()
             self.stats = dict(ready=[], buy=[], failed=[])
+            self.blockers = {}       # sym -> [best % change, Counter of reasons] during the window: "why no BUY?"
 
     def _emit(self, key, kind, title, body, priority=3, tags=None):
         if key in self.sent:
@@ -247,7 +248,8 @@ class AlertManager:
         self._new_day(now.date())
         if C.ALERT_MARKET_EVENTS:
             self._schedule(now, ms, stocks, mood)
-        self._stocks(now, stocks, mood)      # entries only happen inside the window; trade exits are sent any time
+        self._stocks(now, stocks, mood)
+        self._track_blockers(now, stocks, ms)      # entries only happen inside the window; trade exits are sent any time
 
     # ---- market schedule
     def _schedule(self, now, ms, stocks, mood):
@@ -279,8 +281,35 @@ class AlertManager:
             if ts and ts.get("list"):
                 body += "\nScoreboard: %d wins, %d losses, total %+.1fR" % (ts["wins"], ts["losses"], ts["r"])
                 body += "\n" + "\n".join("%s %s %+.1fR" % (t["sym"], t["result"] or "open", t["r"] or 0) for t in ts["list"][:8])
+            if not st["buy"]:
+                body += self._why_quiet()
             body += "\nMomentum usually fades now. Review your trades and the signals log."
             self._emit(d + ":window_close", "market", "Trading window closed", body, 2, ["checkered_flag"])
+
+    def _track_blockers(self, now, stocks, ms):
+        """During the window, remember each mover's biggest % gain and what kept it from a BUY."""
+        today = (ms or {}).get("today")
+        if not today or not (today["win_start"] <= now < today["win_end"]):
+            return
+        bl = getattr(self, "blockers", None)
+        if bl is None:
+            bl = self.blockers = {}
+        for s in stocks:
+            chg = s.get("chg")
+            if chg is None or chg < 5:
+                continue
+            e = bl.setdefault(s["sym"], [chg, Counter()])
+            e[0] = max(e[0], chg)
+            e[1][s.get("reason") or s.get("signal") or "?"] += 1
+
+    def _why_quiet(self):
+        """No BUY today: say what stopped the day's biggest movers, so a quiet day is explained, not a mystery."""
+        bl = getattr(self, "blockers", None) or {}
+        top = sorted(bl.items(), key=lambda kv: -kv[1][0])[:5]
+        if not top:
+            return "\nWhy no BUY: no stock was up 5%+ during the window (quiet market, or the scanner had no data)."
+        lines = ["%s %+.0f%%: %s" % (sym, chg, str(c.most_common(1)[0][0])[:70]) for sym, (chg, c) in top]
+        return "\nWhy no BUY (biggest movers, main blocker):\n" + "\n".join(lines)
 
     # ---- stock signals
     def _stocks(self, now, stocks, mood):

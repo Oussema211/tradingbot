@@ -73,14 +73,19 @@ M.load_setup_hist = lambda: None   # and every day is judged on the same rules (
 
 _alp = M.alp
 def alp_retry(path, **params):
-    """Alpaca allows ~200 calls a minute: wait and retry when a long backtest hits the limit."""
+    """Alpaca allows ~200 calls a minute: wait and retry when a long backtest hits the limit,
+    and on network hiccups (read timeouts, dropped connections) instead of crashing the whole backtest."""
     for k in range(6):
         try:
             return _alp(path, **params)
         except RuntimeError as e:
-            if "429" not in str(e) or k == 5:
+            if ("429" not in str(e) and "HTTP 5" not in str(e)) or k == 5:
                 raise
             time.sleep(5 * (k + 1))
+        except (TimeoutError, OSError) as e:      # socket timeout, URLError, connection reset
+            if k == 5:
+                raise
+            time.sleep(3 * (k + 1))
 M.alp = alp_retry
 
 

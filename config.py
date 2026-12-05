@@ -92,8 +92,10 @@ DISCORD_WEBHOOK = env("DISCORD_WEBHOOK_URL")
 ALERT_LEVEL = env("ALERT_LEVEL", "buy").lower()  # ready = GET READY + BUY, buy = only BUY signals
 ALERT_MIN_SCORE = int(env_float("ALERT_MIN_SCORE", 60))
 # Hard gates: a stock failing any of these pillars is NO TRADE (never GET READY or BUY). Empty = old weighted behavior.
-# Keys: price, float, rvol, volume, catalyst. An unknown float (data blocked) doesn't block; the catalyst must be a real one.
-MUST_PILLARS = [x.strip() for x in env("MUST_PILLARS", "price,float,rvol,catalyst").lower().split(",") if x.strip()]
+# Keys: price, float, rvol, volume, catalyst. An unknown float (data blocked) doesn't block.
+# The catalyst is NOT a gate by default: a volatile stock trending up on a clean pullback is tradable without perfect news
+# (news still adds points, dilution still blocks). Add ",catalyst" to demand a strong headline (FDA, contract, merger...).
+MUST_PILLARS = [x.strip() for x in env("MUST_PILLARS", "price,float,rvol").lower().split(",") if x.strip()]
 # Backtest stats (python replay.py --days 40 --save-stats): each alert shows its setup's track record, and a setup
 # whose backtest lost money over at least STATS_MIN_TRADES trades is muted (NO TRADE). MUTE_LOSING_SETUPS=0 = show only.
 MUTE_LOSING_SETUPS = env_bool("MUTE_LOSING_SETUPS", True)

@@ -13,6 +13,10 @@ It never places orders. Education only, not financial advice.
 2. Copy `.env.example` to `.env` and paste your Alpaca paper keys (free at alpaca.markets). *(Your current keys are already in `.env`.)*
 3. Double-click **START.bat**. The dashboard opens at http://localhost:8765.
    `START_DEMO.bat` shows fake data so you can see everything outside market hours.
+4. **Don't want the PC on all day?** Double-click **SCHEDULE_WINDOW.bat** once. Every weekday at 13:50 (your time) the
+   scanner starts by itself (waking the PC from sleep), and it exits at 11:05 New York time. Put the PC to **sleep**, not
+   shut down; if it was off, the scan starts as soon as you turn it on. Undo with `UNSCHEDULE_WINDOW.bat`.
+   Run only ONE copy at a time (PC *or* GitHub Actions): two copies send every message twice.
 
 ---
 
@@ -59,7 +63,7 @@ A 86 · Micro pullback · RVOL 126x · Float 0.69M · +30%
 ⚠ Micro-cap ($20M) · Late morning
 ⏱ broke 09:58:13 · sent 09:58:18 (+5s) · Schwab live tape
 ```
-**Core pillars are hard gates** (`MUST_PILLARS=price,float,rvol,catalyst`): a big float, a stock outside $2-20, RVOL under 5x or no real catalyst (analyst notes and vague PRs don't count) is NO TRADE, never GET READY or BUY. An unknown float (data blocked) doesn't block. Set `MUST_PILLARS=` to go back to weighted scoring only.
+**Core pillars are hard gates** (`MUST_PILLARS=price,float,rvol`): a big float, a stock outside $2-20 or RVOL under 5x is NO TRADE, never GET READY or BUY. An unknown float (data blocked) doesn't block. **The catalyst is not a gate:** the bot trades volatile stocks moving up on clean pullbacks, news or not. A strong headline is a bonus, any other headline is neutral, no news costs 1 point, bad news (failed trial, bankruptcy, delisting...) costs 2, dilution still blocks. Every signal must also pass **Volatile & moving up**: up 5%+, an 8%+ range today, 1-minute candles swinging 0.5%+ of price, and no lower lows over the last 16 minutes. Add `,catalyst` to `MUST_PILLARS` to demand a strong headline again, or set `MUST_PILLARS=` for weighted scoring only.
 
 ---
 
