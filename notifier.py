@@ -14,6 +14,7 @@ from collections import deque, Counter
 from datetime import datetime, timedelta
 
 import config as C
+import ai_judge
 
 log = logging.getLogger("desk.alerts")
 UA = "MomentumDesk/2.0"
@@ -162,6 +163,9 @@ def share_plan(s):
     return dict(shares=sh, risk=sh * per, cost=sh * s["max_price"]) if sh > 0 else None
 
 
+ALERTS_AI = [None]     # the running AIJudge, so the static alert builders can reach it
+
+
 class AlertManager:
     """Turns scan results into a small number of useful notifications (no spam, no repeats after a restart)."""
 
@@ -176,6 +180,8 @@ class AlertManager:
         self.stats = dict(ready=[], buy=[], failed=[])
         self.err_since = None
         self.err_sent = False
+        self.ai = ai_judge.AIJudge()   # Gemini second opinion (off without GEMINI_API_KEY)
+        ALERTS_AI[0] = self.ai
         self._load()
 
     # ---- persistence: alerts already sent today survive a restart
@@ -225,7 +231,7 @@ class AlertManager:
                     "Mode: %s · data feed: %s\nAlerts: %s (%s)\nTrading window: %s-%s New York time." % (
                         "DEMO" if C.DEMO else "LIVE",
                         "synthetic" if C.DEMO else ("Yahoo full volume (Alpaca %s backup)" % C.FEED.upper()) if C.YAHOO_CANDLES else C.FEED.upper(), ch,
-                        "GET READY + BUY" if C.ALERT_LEVEL == "ready" else "BUY only",
+                        ("GET READY + BUY" if C.ALERT_LEVEL == "ready" else "BUY only") + (" + AI WATCH (Gemini)" if C.GEMINI_KEY and C.AI_WATCH_ALERTS else " + AI opinion" if C.GEMINI_KEY else ""),
                         C.TRADE_FROM.strftime("%H:%M"), C.TRADE_UNTIL.strftime("%H:%M")), priority=2, tags=["rocket"])
 
     def data_warning(self, now, text):
@@ -249,7 +255,11 @@ class AlertManager:
         if C.ALERT_MARKET_EVENTS:
             self._schedule(now, ms, stocks, mood)
         self._stocks(now, stocks, mood)
-        self._track_blockers(now, stocks, ms)      # entries only happen inside the window; trade exits are sent any time
+        self._track_blockers(now, stocks, ms)
+        try:
+            self._ai(now, stocks, mood, ms)
+        except Exception as e:
+            log.warning("AI step failed: %s", e)      # entries only happen inside the window; trade exits are sent any time
 
     # ---- market schedule
     def _schedule(self, now, ms, stocks, mood):
@@ -276,7 +286,7 @@ class AlertManager:
                        today["win_end"].strftime("%H:%M"), 3, ["green_circle"])
         if today["win_end"] <= now < today["win_end"] + timedelta(minutes=30):
             st = self.stats
-            body = "Today: %d GET READY, %d BUY, %d cancelled plans." % (len(st["ready"]), len(st["buy"]), len(st["failed"]))
+            body = "Today: %d GET READY, %d BUY, %d AI WATCH, %d cancelled plans." % (len(st["ready"]), len(st["buy"]), len(st.get("watch", [])), len(st["failed"]))
             ts = getattr(self, "trades", None)
             if ts and ts.get("list"):
                 body += "\nScoreboard: %d wins, %d losses, total %+.1fR" % (ts["wins"], ts["losses"], ts["r"])
@@ -301,6 +311,62 @@ class AlertManager:
             e = bl.setdefault(s["sym"], [chg, Counter()])
             e[0] = max(e[0], chg)
             e[1][s.get("reason") or s.get("signal") or "?"] += 1
+
+    # ---- AI second opinion + "WATCH this stock" alerts
+    def _ai(self, now, stocks, mood, ms):
+        if not self.ai.enabled:
+            return
+        today = (ms or {}).get("today")
+        if not today or not (today["win_start"] - timedelta(minutes=5) <= now < today["win_end"]):
+            return
+        hard = ("offering / dilution news", "SEC offering prospectus filed in the last 10 days")
+        cands = [s for s in stocks if (s.get("chg") or 0) >= C.AI_MIN_CHG and 1.5 <= (s.get("price") or 0) <= 25
+                 and not any(b in hard for b in s.get("blocks") or []) and (s.get("float_m") is None or s["float_m"] <= 50)]
+        cands.sort(key=lambda s: -(s.get("chg") or 0))
+        cands = cands[:5]
+        for s in stocks:          # a stock with a live plan always gets a fresh opinion for its alert
+            if s.get("entry") and s not in cands:
+                cands.append(s)
+        for s in cands:          # a fresh BUY gets a fresh look right away (the price just broke out)
+            o = self.ai.get(s["sym"])
+            self.ai.request(s, mood, force=s.get("signal") in ("BUY NOW", "BUY HALF") and (not o or o["t"] < (s.get("fired") or 0)))
+        if not C.AI_WATCH_ALERTS or not (today["win_start"] <= now < today["win_end"]):
+            return
+        d = now.date().isoformat()
+        watched = self.stats.setdefault("watch", [])
+        for s in cands:
+            o = self.ai.get(s["sym"], max_age=240)
+            if not o or o["verdict"] not in ("TAKE", "WATCH") or o["confidence"] < C.AI_WATCH_MIN:
+                continue
+            if len(watched) >= C.AI_MAX_WATCH or s["sym"] in watched or s["sym"] in self.stats["buy"]:
+                continue
+            if o.get("price") and abs(s["price"] / o["price"] - 1) > 0.04:
+                continue          # the price moved away since the AI looked: wait for a fresh opinion
+            if self._emit("%s:%s:watch" % (d, s["sym"]), "ready", self._watch_title(s, o), self._watch_body(s, o), 4, ["eyes"]):
+                watched.append(s["sym"])
+
+    @staticmethod
+    def _watch_title(s, o):
+        lvl = " · key %s" % usd(o["level"]) if isinstance(o.get("level"), (int, float)) and o["level"] > 0 else ""
+        return "%s %s %s %s · AI %d%s" % ("✅ TARGET" if o["verdict"] == "TAKE" else "👀 WATCH", s["sym"], usd(s["price"]),
+                                         "%+.0f%%" % s["chg"], o["confidence"], lvl)
+
+    @staticmethod
+    def _watch_body(s, o):
+        L = [o.get("why", "")[:200], "Risk: " + o.get("risk", "")[:100]]
+        if s.get("entry"):
+            L.append("Bot plan: %s · entry %s · stop %s · target %s" % (s.get("setup") or "", usd(s["entry"]), usd(s["stop"]), usd(s["target"])))
+        else:
+            L.append("Bot: %s (%s)" % (s.get("signal"), (s.get("reason") or "")[:70]))
+        fm = s.get("float_m")
+        L.append(" · ".join(x for x in ("RVOL %.0fx" % s["rvol"] if s.get("rvol") else "",
+                                         ("Float %.1fM" % fm) if fm is not None else "Float ?",
+                                         "VWAP %s" % usd(s["vwap"]) if s.get("vwap") else "",
+                                         "HOD %s" % usd(s["hod"]) if s.get("hod") else "") if x))
+        if s.get("news"):
+            L.append("📰 " + s["news"][0]["h"][:90])
+        L.append("AI opinion, not a signal: you decide, stop before you buy.")
+        return "\n".join(L)
 
     def _why_quiet(self):
         """No BUY today: say what stopped the day's biggest movers, so a quiet day is explained, not a mystery."""
@@ -406,6 +472,9 @@ class AlertManager:
             L.append("⚠ " + " · ".join(warn))
         if s.get("book_line"):
             L.append("L2: " + s["book_line"])
+        ai = ALERTS_AI[0] and ai_judge.line(ALERTS_AI[0].get(s["sym"], max_age=300))
+        if ai:
+            L.append(ai)
         if s.get("news"):
             L.append("📰 " + s["news"][0]["h"][:90])
         if s.get("fired") and s["signal"] != "GET READY":

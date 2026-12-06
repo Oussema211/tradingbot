@@ -102,6 +102,17 @@ MUTE_LOSING_SETUPS = env_bool("MUTE_LOSING_SETUPS", True)
 STATS_MIN_TRADES = int(env_float("STATS_MIN_TRADES", 12))
 # Mute only a CLEAR loser: average R per trade at or below this. A breakeven record (e.g. -0.02R) is noise, not a loser.
 MUTE_BELOW_R = env_float("MUTE_BELOW_R", -0.10)
+# AI second opinion (Google Gemini, free key at aistudio.google.com). Empty key = off.
+# The AI reads each stock in play like a trader (candles, news, rules) and says TAKE / WATCH / SKIP + the key level.
+GEMINI_KEY = env("GEMINI_API_KEY")
+GEMINI_MODEL = env("GEMINI_MODEL", "gemini-2.5-flash")
+AI_WATCH_ALERTS = env_bool("AI_WATCH_ALERTS", True)      # phone alert "WATCH <stock>" when the AI rates a stock in play as a target
+AI_WATCH_MIN = int(env_float("AI_WATCH_MIN", 70))         # minimum AI confidence for that alert
+AI_MAX_WATCH = int(env_float("AI_MAX_WATCH", 5))          # at most this many WATCH alerts a day (one per stock)
+AI_MIN_CHG = env_float("AI_MIN_CHG", 10)                  # only stocks up this much % today are sent to the AI
+AI_REFRESH_SEC = int(env_float("AI_REFRESH_SEC", 180))    # a fresh opinion per stock at most every 3 minutes
+AI_MAX_CALLS = int(env_float("AI_MAX_CALLS", 200))        # daily cap on AI calls (cost / free-tier guard)
+AI_TIMEOUT = int(env_float("AI_TIMEOUT", 30))
 ALERT_MARKET_EVENTS = env_bool("ALERT_MARKET_EVENTS", True)
 PUBLIC_URL = env("PUBLIC_URL").rstrip("/")         # e.g. https://desk.example.com, added as a link in alerts
 

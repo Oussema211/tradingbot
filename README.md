@@ -65,6 +65,15 @@ A 86 · Micro pullback · RVOL 126x · Float 0.69M · +30%
 ```
 **Core pillars are hard gates** (`MUST_PILLARS=price,float,rvol`): a big float, a stock outside $2-20 or RVOL under 5x is NO TRADE, never GET READY or BUY. An unknown float (data blocked) doesn't block. **The catalyst is not a gate:** the bot trades volatile stocks moving up on clean pullbacks, news or not. A strong headline is a bonus, any other headline is neutral, no news costs 1 point, bad news (failed trial, bankruptcy, delisting...) costs 2, dilution still blocks. Every signal must also pass **Volatile & moving up**: up 5%+, an 8%+ range today, 1-minute candles swinging 0.5%+ of price, and no lower lows over the last 16 minutes. Add `,catalyst` to `MUST_PILLARS` to demand a strong headline again, or set `MUST_PILLARS=` for weighted scoring only.
 
+### AI second opinion (Gemini)
+Put a free Google Gemini key in `.env` (`GEMINI_API_KEY=...`, from aistudio.google.com). During the window, the AI reads
+the day's hottest stocks like a trader: the last 30 one-minute candles, VWAP, float, volume, headlines, SEC flags and
+the bot's own rules. It answers **TAKE / WATCH / SKIP**, a confidence, one sentence why, the **key price** and the main risk.
+- Every BUY / GET READY alert gets a `🤖 AI ...` line.
+- **👀 WATCH alerts**: when the AI rates a stock in play as a target (confidence 70+), you get it on your phone even if the
+  strict rules haven't fired yet: "look at that stock, here's the level". Max 5 a day, once per stock (`AI_MAX_WATCH`).
+- It runs in the background, so it never slows a BUY alert. It's an opinion, not a signal: it can't see the future.
+
 ---
 
 ## 2b. Real-time Level 2 (order book), free with Schwab
