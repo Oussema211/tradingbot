@@ -70,6 +70,10 @@ SCHWAB_APP_KEY = env("SCHWAB_APP_KEY")
 SCHWAB_APP_SECRET = env("SCHWAB_APP_SECRET")
 SCHWAB_CALLBACK = env("SCHWAB_CALLBACK_URL", "https://127.0.0.1")   # must match the app's callback exactly
 L2_MAX_SYMBOLS = int(env_float("L2_MAX_SYMBOLS", 12))               # order books streamed at once (top of the list)
+# FREE alternative when Schwab is not set up: the live tape from Alpaca's websocket (your existing key), read as order
+# flow (buyers vs sellers, hidden sellers/buyers, tape speed, big prints). Free plan: 1 connection, 30 symbols.
+ORDER_FLOW = env_bool("ORDER_FLOW", True)
+FLOW_MAX_SYMBOLS = int(env_float("FLOW_MAX_SYMBOLS", 30))
 
 # ---- trading window (New York time) --------------------------------------
 TRADE_FROM = env_time("TRADE_FROM", "09:30")     # set 07:00 to include pre-market setups
@@ -81,6 +85,7 @@ ACCOUNT_SIZE = env_float("ACCOUNT_SIZE", 0)        # 0 = don't show share counts
 RISK_PCT = env_float("RISK_PCT", 1.0)              # % of the account you accept to lose per trade
 MAX_LOSSES = int(env_float("MAX_LOSSES_PER_DAY", 3))  # after this many losing trades in a day: no more BUY signals
 MAX_TRADES_PER_STOCK = int(env_float("MAX_TRADES_PER_STOCK", 2))  # and never re-enter a stock that already lost today
+LOSS_MIN_R = env_float("LOSS_MIN_R", 0.25)  # a trade counts as a LOSS (daily limit) only at -0.25R or worse; smaller = scratch
 
 # ---- notifications --------------------------------------------------------
 TELEGRAM_TOKEN = env("TELEGRAM_BOT_TOKEN")
@@ -95,13 +100,37 @@ ALERT_MIN_SCORE = int(env_float("ALERT_MIN_SCORE", 60))
 # Keys: price, float, rvol, volume, catalyst. An unknown float (data blocked) doesn't block.
 # The catalyst is NOT a gate by default: a volatile stock trending up on a clean pullback is tradable without perfect news
 # (news still adds points, dilution still blocks). Add ",catalyst" to demand a strong headline (FDA, contract, merger...).
-MUST_PILLARS = [x.strip() for x in env("MUST_PILLARS", "price,float,rvol").lower().split(",") if x.strip()]
+# rvol is no longer a gate by default: the "Volume 3x+ normal" check already demands a crowd (5x was a second, stricter copy).
+MUST_PILLARS = [x.strip() for x in env("MUST_PILLARS", "price,float").lower().split(",") if x.strip()]
+# Weighted checks (key = 2 points, minor = 1): a BUY is allowed with up to this many points missing. Was 2: far too strict.
+SOFT_ALLOWED = int(env_float("SOFT_ALLOWED", 5))
 # Backtest stats (python replay.py --days 40 --save-stats): each alert shows its setup's track record, and a setup
 # whose backtest lost money over at least STATS_MIN_TRADES trades is muted (NO TRADE). MUTE_LOSING_SETUPS=0 = show only.
 MUTE_LOSING_SETUPS = env_bool("MUTE_LOSING_SETUPS", True)
 STATS_MIN_TRADES = int(env_float("STATS_MIN_TRADES", 12))
 # Mute only a CLEAR loser: average R per trade at or below this. A breakeven record (e.g. -0.02R) is noise, not a loser.
 MUTE_BELOW_R = env_float("MUTE_BELOW_R", -0.10)
+# ---- decisiveness: one committed answer per stock instead of a signal that flips every scan
+# Conviction 0-100 (pillars + checklist margin + backtest edge + live record + tape + room + AI + time/market).
+# A qualifying BUY at or above FULL_SIZE_MIN is a full-size BUY NOW; below it, BUY HALF (same plan, half the shares).
+FULL_SIZE_MIN = int(env_float("FULL_SIZE_MIN", 70))
+# Once a GET READY is called, its trigger and stop are FROZEN for this long (or until it triggers / breaks the stop).
+# Before: a new pullback every few seconds moved the entry (VEEA 8.77 -> 8.90 -> 9.47 -> 9.51 in 4 minutes).
+PLAN_LOCK_SEC = int(env_float("PLAN_LOCK_SEC", 600))
+# A GET READY only drops back to WAIT when the reason holds this many scans in a row (one bad tick is not a reason).
+DEMOTE_SCANS = int(env_float("DEMOTE_SCANS", 3))
+# Execution (execution.py): the spread is judged against YOUR STOP DISTANCE, not the price. Over these fractions of the
+# risk = NO TRADE (the fill alone eats the trade). Estimated spreads (no usable quote) get a little more room.
+SPREAD_MAX_R = env_float("SPREAD_MAX_R", 0.35)          # real Level 2 spread
+SPREAD_MAX_R_EST = env_float("SPREAD_MAX_R_EST", 0.40)  # spread estimated from the trades (both 10- and 20-candle estimates)
+# An ESTIMATED spread (no Level 2) is a guess from candle wiggle: on a fast opener it reads volatility as spread
+# (USNA 12-08: "~1.1%" = 21c on a $19 stock trading 750k shares) and vetoed every entry. Off = it only costs points
+# and forces half size; a REAL Level 2 spread still blocks. 1 = old behavior (estimate can block).
+SPREAD_EST_BLOCKS = env_bool("SPREAD_EST_BLOCKS", False)
+# Price pillar gate. $2-20 is the sweet spot (still scored that way), but a $19 runner ticking $20.01 must not flip
+# to NO TRADE mid-move. The hard gate only fails outside PRICE_MIN..PRICE_MAX.
+PRICE_MIN = env_float("PRICE_MIN", 2)
+PRICE_MAX = env_float("PRICE_MAX", 25)
 # AI second opinion (Google Gemini, free key at aistudio.google.com). Empty key = off.
 # The AI reads each stock in play like a trader (candles, news, rules) and says TAKE / WATCH / SKIP + the key level.
 GEMINI_KEY = env("GEMINI_API_KEY")
@@ -122,7 +151,7 @@ HOST = env("HOST", "127.0.0.1")                   # 0.0.0.0 to accept connection
 PORT = int(env_float("PORT", 8765))
 DASHBOARD_PASSWORD = env("DASHBOARD_PASSWORD")
 HEADLESS = "--no-browser" in sys.argv or env_bool("HEADLESS") or HOST not in ("127.0.0.1", "localhost")
-INTERVAL = 3 if DEMO else max(2, int(env_float("SCAN_INTERVAL", 3)))   # seconds between scans (10 missed breakouts)
+INTERVAL = 2 if DEMO else max(1, int(env_float("SCAN_INTERVAL", 2)))   # seconds between scans (results are pushed to the dashboard live)
 DATA_DIR = env("DATA_DIR") or HERE
 LOG_LEVEL = env("LOG_LEVEL", "INFO").upper()
 # Exit by itself at this New York time (for scheduled runs such as GitHub Actions). Empty = run forever.

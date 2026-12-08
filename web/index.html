@@ -277,7 +277,17 @@ function todo(s){const z=s.entry?sizeOf(s):null,c=CLS[s.signal],L=[];
  if(/BUY/.test(s.signal)){L.push('Place the stop-loss order right after you are filled.');L.push(`Price already above ${usd(maxp(s))}? Don't buy. Too late.`)}
  if(s.signal==='GET READY')L.push(`Set a price alert at ${usd(s.entry)}. The app tells you BUY NOW or NO TRADE the moment it breaks.`);
  if(data.mood&&data.mood.tone==='bad'&&/BUY|READY/.test(s.signal))L.push('<span class="warn">Weak market today: take profits early.</span>');
- return `<div class="verdict" style="--c:var(--${VAR[c]})">${head}<small>Checks passed: ${s.passed}/${s.total}${s.trade?' · trade opened '+esc(s.trade.opened_ny)+' NY at '+usd(s.trade.entry):''}</small></div>`+(L.length?'<ol class="todo">'+L.map(x=>'<li>'+x+'</li>').join('')+'</ol>':'')}
+ return `<div class="verdict" style="--c:var(--${VAR[c]})">${head}<small>Checks passed: ${s.passed}/${s.total}${s.trade?' · trade opened '+esc(s.trade.opened_ny)+' NY at '+usd(s.trade.entry):''}</small></div>`+(L.length?'<ol class="todo">'+L.map(x=>'<li>'+x+'</li>').join('')+'</ol>':'')+decide(s)}
+
+// the committed answer: one call, the size, why yes / why not, and what cancels it. Every conviction point is shown.
+function decide(s){const v=s.verdict;if(!v)return'';const col=v.level==='BLOCKED'?'bad':v.score>=75?'ok':v.score>=55?'gold':'mute';
+ return`<div class="card" style="margin-top:12px"><h3>Final decision · conviction <b style="color:var(--${col})">${v.score}/100 ${esc(v.level)}</b></h3>
+ <p style="font-size:16px;margin:6px 0"><b>${esc(v.call)}</b></p>
+ ${s.exec_line?`<p style="margin:4px 0">💧 <b>Execution:</b> ${esc(s.exec_line)}${s.execution&&s.execution.spread_src!=='real'?' <span class="mute">(no Level 2: connect Schwab for the real book)</span>':''}</p>`:''}
+ ${v.yes&&v.yes.length?`<p class="ok" style="margin:4px 0">✔ ${v.yes.map(esc).join(' · ')}</p>`:''}
+ ${v.no&&v.no.length?`<p class="warn" style="margin:4px 0">✖ ${v.no.map(esc).join(' · ')}</p>`:''}
+ <ul class="ck">${(v.parts||[]).map(p=>`<li><span>${esc(p[0])}</span><b class="${p[1]<0?'bad':p[1]>0?'ok':'mute'}">${p[1]>0?'+':''}${p[1]}</b><small>${esc(p[2])}</small></li>`).join('')}</ul>
+ <p class="mute" style="margin:6px 0 0">Full size at ${(data.settings&&data.settings.full_min)||70}+ conviction, half size below. A loaded plan's prices are frozen until it fires, breaks its stop or expires.</p></div>`}
 
 function checks(s){return`<h3>The checklist</h3><p class="expl">Every <span class="must">MUST</span> item has to pass. The others are weighted: key items cost 2 points, minor ones 1. BUY only if ${s.allowed} point${s.allowed===1?'':'s'} or fewer are missing (now: ${s.penalty}). Unknown data (?) doesn't count against it.</p>
  <ul class="ck">${(s.checks||[]).map(c=>`<li>${ICON(c[1])}<span>${esc(c[0])}${c[2]?'<span class="must">MUST</span>':c[4]===2?'<span class="must" style="color:var(--mute)">KEY</span>':''}</span><small>${esc(c[3])}</small></li>`).join('')}</ul>`}
@@ -367,7 +377,7 @@ function ticket(s){
 const flipTag=k=>{const b=k.split(' ')[0]==='CLOSED'?'go':CLS[k]||'idle';return`<span class="tag ${b}" style="--c:var(--${VAR[b]})">${esc(k==='-'?'NOT TODAY':k)}</span>`};
 function explainCard(s){const e=s.explain;if(!e)return'';
  return`<h3>Why ${esc(s.signal)}, and what would change it</h3><p class="expl">${esc(e.means)}</p>
- <div class="tipgrp"><b class="warn">WHY IT IS ${esc(s.signal)} RIGHT NOW</b><ul class="tips">${e.why.map(w=>`<li>${ICON(/^(Hard stop|Failed|Missing|Not strong)/.test(w)?'bad':/^Level 2: Book favors buyers/.test(w)?'good':/^Level 2: Book favors sellers/.test(w)?'bad':'warn')}<span>${esc(w)}</span></li>`).join('')||'<li><span class="mute">Nothing to add.</span></li>'}</ul></div>
+ <div class="tipgrp"><b class="warn">WHY IT IS ${esc(s.signal)} RIGHT NOW</b><ul class="tips">${e.why.map(w=>`<li>${ICON(/^(Hard stop|Failed|Missing|Not strong)/.test(w)?'bad':/^Level 2: (Book|Tape) favors buyers/.test(w)?'good':/^Level 2: (Book|Tape) favors sellers/.test(w)?'bad':'warn')}<span>${esc(w)}</span></li>`).join('')||'<li><span class="mute">Nothing to add.</span></li>'}</ul></div>
  ${e.flip.length?`<div class="tipgrp"><b class="ok">EVERY WAY IT CAN CHANGE</b><ul class="flip">${e.flip.map(f=>`<li>${flipTag(f[0])}<span>${esc(f[1])}</span></li>`).join('')}</ul></div>`:''}`}
 
 // ---- Level 2: live order book, polled every second for the selected stock
@@ -383,6 +393,7 @@ function ladder(b){const mx=Math.max(1,...b.bids.slice(0,10).map(x=>x[1]),...b.a
 function l2html(){const st=(book&&book.status)||(data&&data.l2)||{};
  if(!book||book.sym!==sel)return'<p class="mute">Loading the order book...</p>';
  if(!book.ok)return`<p class="mute">${esc(book.why||'')} ${st.enabled?(st.logged_in||st.demo?'It appears within a few seconds for the top stocks.':'Log in to Schwab in the <b>Level 2</b> box on the right.'):'See the <b>Level 2</b> box on the right to switch it on (free with a Schwab account).'}</p>`;
+ if(book.flow)return flowhtml(book,st);
  const b=book,tot=(b.bid_near||0)+(b.ask_near||0),bp=tot?Math.round(100*b.bid_near/tot):50,c=b.tone==='good'?'ok':b.tone==='bad'?'bad':'gold';
  const grp=(k,lab,cls)=>{const L=b.reads.filter(r=>TONE[r[0]]===k);return L.length?`<div class="tipgrp"><b class="${cls}">${lab}</b><ul class="tips">${L.map(r=>`<li>${ICON(r[0]==='info'?null:r[0])}<span><b>${esc(r[1])}</b><small>${esc(r[2])}</small></span></li>`).join('')}</ul></div>`:''};
  return`<div class="l2top"><div class="verdict" style="--c:var(--${c})">${esc(b.headline)}<small>${esc(b.src||'')} book${st.demo?' (DEMO, fake)':''} · ${b.fresh?'live, '+b.age+' s old':'<b class="bad">STALE '+Math.round(b.age)+' s</b>'} · bid ${px(b.bid)} / ask ${px(b.ask)}${b.spread_pct!=null?' · spread '+b.spread_pct+'%':''}</small></div></div>
@@ -392,10 +403,20 @@ function l2html(){const st=(book&&book.status)||(data&&data.l2)||{};
  <h3 style="font-size:18px">Every possibility from here</h3><p class="expl">What each next move in the book would mean. Watch for the first one that happens.</p>
  <div class="poss">${b.possible.map(p=>`<div style="--c:var(--${PC[p[0]]})"><b>${esc(p[1])}</b>${esc(p[2])}</div>`).join('')}</div>
  <p class="mute" style="margin:10px 0 0">Level 2 shows intentions, not trades: orders can be pulled in a split second, and big players hide size. Use it to confirm a setup, never as the only reason to buy.</p>`}
+function flowhtml(b,st){const tot=(b.bid_near||0)+(b.ask_near||0),bp=tot?Math.round(100*b.bid_near/tot):50,c=b.tone==='good'?'ok':b.tone==='bad'?'bad':'gold';
+ const grp=(k,lab,cls)=>{const L=b.reads.filter(r=>TONE[r[0]]===k);return L.length?`<div class="tipgrp"><b class="${cls}">${lab}</b><ul class="tips">${L.map(r=>`<li>${ICON(r[0]==='info'?null:r[0])}<span><b>${esc(r[1])}</b><small>${esc(r[2])}</small></span></li>`).join('')}</ul></div>`:''};
+ const tape=(b.prints||[]).map(x=>`<tr><td class="mute">${x[0]}s</td><td class="n ${x[3]>0?'ok':x[3]<0?'bad':''}">${px(x[1])}</td><td class="n ${x[2]>=b.big_min?'gold':''}">${shr(x[2])}</td><td class="${x[3]>0?'ok':x[3]<0?'bad':'mute'}">${x[3]>0?'BUY':x[3]<0?'SELL':'-'}</td></tr>`).join('');
+ return`<div class="l2top"><div class="verdict" style="--c:var(--${c})">${esc(b.headline)}<small>${esc(b.src)} · ${b.fresh?'last print '+b.age+' s ago':'<b class="bad">no print for '+Math.round(b.age)+' s</b>'}${b.bid?' · IEX bid '+px(b.bid)+' / ask '+px(b.ask):''}${b.speed!=null?' · tape speed '+b.speed+'x':''}</small></div></div>
+ <div class="imb" title="Shares bought at the ask vs sold at the bid, last 3 minutes"><i style="width:${bp}%"></i></div><p class="mute" style="margin:0 0 10px">Last 3 min: <span class="ok">${shr(b.bid_near)} shares bought</span> vs <span class="bad">${shr(b.ask_near)} sold</span>${b.imb!=null?' ('+b.imb+'x)':''}. Gold sizes = big prints.</p>
+ <div class="lad"><table><thead><tr><th>AGO</th><th class="n">PRICE</th><th class="n">SHARES</th><th>SIDE</th></tr></thead><tbody>${tape||'<tr><td class="mute" colspan="4">No prints yet</td></tr>'}</tbody></table></div>
+ <h3 style="font-size:18px">What the tape is telling you</h3>${grp('bad','AGAINST THE TRADE','bad')}${grp('good','IN YOUR FAVOR','ok')}${grp('warn','GOOD TO KNOW','warn')}
+ <h3 style="font-size:18px">Every possibility from here</h3><div class="poss">${b.possible.map(p=>`<div style="--c:var(--${PC[p[0]]})"><b>${esc(p[1])}</b>${esc(p[2])}</div>`).join('')}</div>
+ <p class="mute" style="margin:10px 0 0">Free order flow from the ${esc((st.feed||'iex').toUpperCase())} tape: a sample of all trades, so the buy/sell balance is an estimate. Real trades can't be faked like book orders, but use it to confirm a setup, never as the only reason to buy.</p>`}
 function drawL2(force){const el=$('l2');if(!el)return;const h=l2html();if(force||h!==lastL2){lastL2=h;el.innerHTML=h}}
 async function pollBook(){if(!sel||document.hidden)return;try{const r=await fetch('/api/book?sym='+encodeURIComponent(sel),{cache:'no-store'});if(r.ok){book=await r.json();drawL2()}}catch(e){}}
 function l2card(){const st=(data&&data.l2)||{};
  if(st.demo)return'<h2>Level 2</h2><p class="mute">Demo mode: the order books are fake, so you can see how the panel works. Real books come from Schwab in live mode.</p>';
+ if(st.flow)return`<h2>Level 2: free order flow</h2><p class="${st.live?'ok':'warn'}" style="margin-top:0">${st.live?'Live tape: buyers vs sellers for the top '+st.symbols+' stocks (Alpaca '+esc((st.feed||'iex').toUpperCase())+', free).':'Connecting: '+esc(st.status)+(st.error?': '+esc(st.error):'')}</p><p class="mute" style="margin:0">Every trade is read as a buy or a sell; hidden sellers, tape speed and big prints are flagged. The AI reads it too. For the full order book, connect Schwab (SCHWAB_APP_KEY in .env).</p>`;
  if(!st.configured)return`<h2>Level 2 (real order book)</h2><p class="mute" style="margin-top:0">Off. Alpaca only gives the best bid/ask (Level 1). Real Level 2 is free with a <b>Charles Schwab</b> brokerage account:</p>
   <ol class="steps"><li>Go to <b>developer.schwab.com</b>, create an app with <b>Market Data Production</b>, callback URL <b>https://127.0.0.1</b>. Approval can take a few days.</li><li>Put <b>SCHWAB_APP_KEY</b> and <b>SCHWAB_APP_SECRET</b> in <b>.env</b> and restart the app.</li><li>Log in once here (a box appears). Repeat every 7 days, as Schwab requires.</li></ol>`;
  if(!st.logged_in)return`<h2>Level 2: connect Schwab</h2><p class="${st.error?'bad':'mute'}" style="margin-top:0">${esc(st.error||'One login and the real order book switches on for 7 days.')}</p>
@@ -437,7 +458,7 @@ function draw(){
  $('err').hidden=!em;$('err').textContent=em?'Data error: '+em:'';
  const list=data.stocks;if(!list.find(s=>s.sym===sel))sel=list[0]&&list[0].sym;
  $('empty').hidden=list.length>0;
- $('rows').innerHTML=list.map(s=>{const c=CLS[s.signal];return`<tr class="row ${s.sym===sel?'sel':''}" data-s="${esc(s.sym)}"><td><span class="sym">${esc(s.sym)}</span><span class="rw">${esc(s.reason&&!/^(BUY|HOLD)/.test(s.signal)?s.reason:s.why)}</span></td><td><span class="tag ${c}" style="--c:var(--${VAR[c]})">${esc(s.signal)}</span></td><td class="n">${s.passed}/${s.total}</td><td class="n"><span class="pg" style="color:var(--${PCOL(s.pillar_score)})" title="${esc(s.pillar_label||'')}">${esc(s.pillar_grade||'-')}</span> <span class="mute">${s.pillar_score??''}</span></td><td class="n">${usd(s.price)}</td><td class="n">${s.chg}%</td><td class="n hide-s">${s.float_m==null?(s.fund&&s.fund.loaded?'?':'...'):s.float_m.toFixed(1)+'M'}</td></tr>`}).join('');
+ $('rows').innerHTML=list.map(s=>{const c=CLS[s.signal];return`<tr class="row ${s.sym===sel?'sel':''}" data-s="${esc(s.sym)}"><td><span class="sym">${esc(s.sym)}</span><span class="rw">${esc(s.reason&&!/^(BUY|HOLD)/.test(s.signal)?s.reason:s.why)}</span></td><td><span class="tag ${c}" style="--c:var(--${VAR[c]})">${esc(s.signal)}</span></td><td class="n">${s.passed}/${s.total}${s.conviction!=null?`<br><small class="${s.conviction>=75?'ok':s.conviction>=55?'warn':'mute'}" title="conviction 0-100">${s.conviction}</small>`:''}</td><td class="n"><span class="pg" style="color:var(--${PCOL(s.pillar_score)})" title="${esc(s.pillar_label||'')}">${esc(s.pillar_grade||'-')}</span> <span class="mute">${s.pillar_score??''}</span></td><td class="n">${usd(s.price)}</td><td class="n">${s.chg}%</td><td class="n hide-s">${s.float_m==null?(s.fund&&s.fund.loaded?'?':'...'):s.float_m.toFixed(1)+'M'}</td></tr>`}).join('');
  banner();const html=ticket(cur());if(html!==lastTk){lastTk=html;$('tk').innerHTML=html;const c=cur();if(c)chart(c);drawL2(true)}
  const l2s=data.l2||{};$('l2pill').textContent=l2s.demo?'Level 2 · demo':l2s.live?'Level 2 · Schwab live':l2s.configured?(l2s.logged_in?'Level 2 · '+(l2s.status||'connecting'):'Level 2 · login needed'):'Level 2 off';$('l2pill').className='pill'+(l2s.live?' live':' off');
  const lc=l2card();if(lc!==lastL2c){lastL2c=lc;$('l2Card').innerHTML=lc}
@@ -456,7 +477,10 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button[dat
  const t=`${s.sym}: buy above ${s.entry.toFixed(2)} (max ${maxp(s).toFixed(2)}), stop loss ${s.stop.toFixed(2)}, target ${s.target.toFixed(2)}`;
  try{await navigator.clipboard.writeText(t);omsg='Copied: '+t}catch(x){omsg=t}draw()});
 async function poll(){try{const r=await fetch('/api/scan',{cache:'no-store'});if(!r.ok)throw new Error(r.status);data=await r.json();checkAlerts();draw()}catch(e){$('err').hidden=false;$('err').textContent='Lost connection to the scanner. Retrying every 3 seconds... (on your PC: is the START.bat window still open?)'}}
-poll();setInterval(poll,3000);
+// live: the scanner pushes each scan the moment it finishes (Server-Sent Events); polling is only the fallback
+let es=null,lastMsg=0;
+function live(){try{es=new EventSource('/api/stream');es.onmessage=e=>{lastMsg=Date.now();try{data=JSON.parse(e.data);$('err').hidden=true;checkAlerts();draw()}catch(x){}};es.onerror=()=>{}}catch(x){es=null}}
+poll();live();setInterval(()=>{if(!es||es.readyState===2||Date.now()-lastMsg>20000)poll()},3000);
 }</script>
 </body>
 </html>

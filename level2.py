@@ -112,14 +112,14 @@ class WS:
             if f is None:
                 c = self.s.recv(65536)
                 if not c:
-                    raise ConnectionError("stream closed by Schwab")
+                    raise ConnectionError("stream closed by the server")
                 self.buf += c
                 continue
             fin, op, payload = f
             if op == 9:
                 self.send(payload, op=10)
             elif op == 8:
-                raise ConnectionError("stream closed by Schwab (%s)" % payload[2:].decode("utf8", "ignore"))
+                raise ConnectionError("stream closed by the server (%s)" % payload[2:].decode("utf8", "ignore"))
             elif op in (0, 1, 2):
                 self.frag.append(payload)
                 if fin:

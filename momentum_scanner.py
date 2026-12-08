@@ -32,10 +32,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
 import config as C
-from notifier import Notifier, AlertManager
+from notifier import Notifier, AlertManager, ALERTS_AI
 from level2 import Level2, login_cli as schwab_login
 from yahoo_feed import YahooFeed
 import pillars as PIL
+import execution as EXE
 
 log = logging.getLogger("desk")
 NY = C.NY
@@ -47,6 +48,9 @@ PAPER = "https://paper-api.alpaca.markets/v2"   # used only for the market clock
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 SEC_UA = "MomentumDesk/1.0 (personal research tool)"
 L2 = Level2(demo=DEMO)      # real-time order book (Schwab). Off until SCHWAB_APP_KEY is set
+if not DEMO and not L2.enabled and C.ORDER_FLOW and KEY and SEC:
+    from orderflow import OrderFlow
+    L2 = OrderFlow(KEY, SEC, FEED)   # no Schwab: the FREE live tape (Alpaca stream) reads buyers vs sellers instead
 YF = YahooFeed(UA, NY, enabled=C.YAHOO_CANDLES and not DEMO)   # full-market candles; IEX is the per-stock fallback
 
 # ---------------------------------------------------------------- helpers
@@ -413,7 +417,7 @@ def merged_news(inp, now):
 # ---------------------------------------------------------------- explain every signal: what it means, why, what would change it
 MEANS = {
     "BUY NOW": "The only time to buy: it broke out the right way and passed every MUST check.",
-    "BUY HALF": "A buy, at half size: it qualifies but with less margin than a full BUY.",
+    "BUY HALF": "A real buy, at half size: every rule passes, but conviction is under FULL_SIZE_MIN (thinner evidence = fewer shares, not no trade).",
     "HOLD": "You're in. The plan is frozen: same stop, same targets. Do nothing unless a rule below fires.",
     "SELL HALF": "+1R reached: bank half, move the stop to your entry. The trade can no longer lose.",
     "EXIT NOW": "Sell everything now. A rule closed the trade: a small loss or a locked gain, as planned.",
@@ -423,6 +427,86 @@ MEANS = {
     "TOO LATE": "It already ran past the entry. Buying now means a far stop and little reward: don't chase.",
     "NO TRADE": "Don't buy. A hard rule is broken (listed below).",
 }
+
+def conviction(x):
+    """How sure the bot is, 0-100, from every piece of evidence it has. Each part is listed so it is never a black box.
+    Pillars 35 + checklist margin 20 + backtest edge 20 + live record +/-5 + tape 10 + room 5 + AI +/-10, minus time/market."""
+    P = []
+    def part(name, pts, detail):
+        P.append([name, int(round(pts)), detail])
+    part("Pillars", 0.35 * (x["pv_score"] or 0), "%s %d/100" % (x["pv_grade"], x["pv_score"] or 0))
+    al, pen = x["allowed"], x["penalty"]
+    part("Checklist margin", 20 * max(0.0, 1 - pen / (al + 1.0)), "%d weighted point%s missing (max %d)" % (pen, "" if pen == 1 else "s", al))
+    bt = x["bt"]
+    if bt and bt.get("n") and not bt.get("thin"):
+        part("Backtest edge", max(0, min(20, 10 + 20 * bt["avg"])), "%s: %+.2fR avg, %d%% win, %d trades" % (
+            bt["label"], bt["avg"], round(100 * bt["w"] / bt["n"]), bt["n"]))
+    elif x["plan"]:
+        part("Backtest edge", 8, "too few backtest trades for this setup (neutral)")
+    else:
+        part("Backtest edge", 0, "no setup yet")
+    hs = x["hs"]
+    if hs and hs["n"] >= 5:
+        part("Your live record", 5 if hs["r"] > 0 else -5, "%dW/%dL %+.1fR" % (hs["w"], hs["n"] - hs["w"], hs["r"]))
+    tape, tb = 0, []
+    if x["press"] is not None and x["press"] >= 1.5:
+        tape += 4; tb.append("buyers %.1fx" % x["press"])
+    if x["tf5"]:
+        tape += 3; tb.append("5-min trend up")
+    if x["rv15"] is not None and x["rv15"] >= 2:
+        tape += 3; tb.append("crowd here %.0fx" % x["rv15"])
+    part("Tape", tape, ", ".join(tb) or "no buying pressure / trend / fresh volume")
+    ex = x.get("ex")
+    if ex and x["plan"]:
+        part("Execution (spread/size/halt)", ex["pts"], EXE.line(ex) or "")
+    rr = x["room_r"]
+    part("Room to run", 5 if rr is None or rr >= 2 else 3 if rr >= 1 else 0,
+         "clear above" if rr is None else "%.1fR to resistance" % rr)
+    ai = ALERTS_AI[0].get(x["sym"], max_age=600) if ALERTS_AI[0] else None
+    if ai:
+        k = ai["confidence"] / 100.0
+        pts = {"TAKE": 10 * k, "WATCH": 4 * k, "SKIP": -10 * k}.get(ai["verdict"], 0)
+        part("AI second opinion", pts, "%s %d%s" % (ai["verdict"], ai["confidence"], " (overruled)" if ai.get("overruled") else ""))
+    if x["late"]:
+        part("Late morning", -5, "after 10:30 NY momentum fades")
+    if x["mood"] and x["mood"].get("tone") == "bad":
+        part("Weak market", -5, "SPY/QQQ/IWM falling")
+    if x.get("blocked"):
+        part("Hard rule broken", -100, x["blocked"])      # no amount of good evidence outweighs a broken hard rule
+    total = max(0, min(100, sum(p[1] for p in P)))
+    return dict(score=total, parts=P)
+
+
+def decision_card(x):
+    """The committed answer: one call, the size, the top reasons for and against, and exactly what cancels it."""
+    u = lambda v: "$%.2f" % v if v is not None else "-"
+    sig, reason, cv, plan = x["sig"], x["reason"], x["cv"], x["plan"]
+    if x["tr"] and x["tr"].get("size"):
+        x["size"] = x["tr"]["size"]          # an open trade keeps the size it was called with (the plan is frozen)
+    yes = [t[1] for t in x["tips"] if t[0] == "good"][:3]
+    no = [t[1] for t in x["tips"] if t[0] == "bad"][:2] + [f for f in x["soft_fail"] if f != "Low float (under 20M)"][:2]
+    expires = None
+    if plan and sig == "GET READY":
+        t0 = plan.get("locked") or plan.get("since") or time.time()
+        expires = datetime.fromtimestamp(t0 + (C.PLAN_LOCK_SEC if plan.get("locked") else 1800), NY).strftime("%H:%M")
+    if x["tr"] and sig in ("HOLD", "SELL HALF", "EXIT NOW", "CLOSED"):
+        call = sig
+    elif sig in ("BUY NOW", "BUY HALF"):
+        call = "BUY %s SIZE · limit %s · stop %s" % (x["size"].upper(), u(x["max_price"]), u(x["stop"]))
+    elif sig == "GET READY":
+        call = "BUY ABOVE %s (max %s) · CANCEL BELOW %s · until %s NY · %s size if it fires" % (
+            u(x["entry"]), u(x["max_price"]), u(x["stop"]), expires, x["size"])
+    elif sig == "TOO LATE":
+        call = "SKIP · already ran past the entry, wait for the next pullback"
+    elif sig == "NO TRADE":
+        call = "SKIP · " + (reason or "rules not met")
+    else:
+        call = "WAIT · " + (reason or "no setup")
+    blocked = any(p[0] == "Hard rule broken" for p in cv["parts"])
+    level = "BLOCKED" if blocked else "HIGH" if cv["score"] >= 75 else "MEDIUM" if cv["score"] >= 55 else "LOW"
+    return dict(call=call, size=x["size"], level=level, score=cv["score"], parts=cv["parts"], yes=yes, no=no[:3],
+                cancel_below=x["stop"] if plan and sig in ("GET READY", "BUY NOW", "BUY HALF") else None, expires=expires)
+
 
 def explain_signal(x):
     """Every reason the signal is what it is, and every way it can change (with prices). Returns dict(means, why, flip)."""
@@ -439,7 +523,7 @@ def explain_signal(x):
         "No offering / dilution": "no dilution: can't change today, the company is selling shares",
         "Clean pullback pattern": ("the %s still there on the next scan (one-scan flickers are ignored)" % plan["setup"].lower()) if plan else
             "a run-up of 3%+, then 1-12 calm candles that keep most of the gain, with price back within 3% of the high (or price testing the pre-market high)",
-        "Tight stop (8% or less)": ("a tighter pullback: the stop is %.1f%% away, 8%% or less is allowed" % x["risk_pct"]) if plan and x["risk_pct"] else
+        "Tight stop (10% or less)": ("a tighter pullback: the stop is %.1f%% away, 10%% or less is allowed" % x["risk_pct"]) if plan and x["risk_pct"] else
             "a pattern first (the stop is the pullback low)",
         "Room to run (1R+ to resistance)": ("a break above %s %s first (only %.1fR above the entry)" % (ra["label"].lower(), u(ra["price"]), rr))
             if ra and rr is not None else "clear",
@@ -454,6 +538,7 @@ def explain_signal(x):
         "Buyers in control (last 10 min)": "more volume on green candles than red over the last 10 minutes (1.2x+)",
         "5-minute trend up": "the 5-minute chart closing above its 9 EMA",
         "Order book with you (Level 2)": "the Level 2 book not leaning against the trade (no stacked sellers, hidden seller or big seller before +1R)",
+        "Order flow with you (live tape)": "the live tape not against the trade (sellers not hitting bids, no hidden seller at the entry)",
         "This setup has an edge (past results)": "this setup type to stop losing in your trade history",
         "Up 10%+ today": "the stock up 10%+ on the day",
         "Trend up (9 EMA + MACD)": "price above the 9 EMA with MACD positive",
@@ -559,12 +644,18 @@ def analyze(inp, now, window_open, mood=None):
     vol = sum(b["v"] for b in bars)
     m = now.hour * 60 + now.minute
     hist = inp.get("hist") or []
-    same = sum(c[m] for c in hist) / len(hist) if len(hist) >= 3 else 0
+    # Baseline = a TYPICAL day, not the mean: a stock in play for days (TWG 12-08: 70M, 25M, 15M the days before) has
+    # spike days that inflate a mean, so 11M shares on a 0.16M float read as "1x normal". Lower median ignores spikes.
+    lmed = lambda L: sorted(L)[(len(L) - 1) // 2] if L else 0
+    same = lmed([c[m] for c in hist]) if len(hist) >= 3 else 0
+    dvols = [b.get("v") or 0 for b in (inp.get("daily") or [])][-20:]
+    exp = (lmed(dvols) if len(dvols) >= 5 else inp["avg_vol"] or 0) * expected_frac(m)
+    cands = []
     if same > 0:
-        rvol, rsrc = vol / same, "vs %d-day avg, same time" % len(hist)
-    else:
-        exp = inp["avg_vol"] * expected_frac(m) if inp["avg_vol"] else 0
-        rvol, rsrc = (vol / exp if exp > 0 else 0), "estimate"
+        cands.append((vol / same, "vs typical of %d days, same time" % len(hist)))
+    if exp > 0:
+        cands.append((vol / exp, "vs 20-day median volume"))
+    rvol, rsrc = max(cands) if cands else (0, "estimate")
     closes = [b["c"] for b in bars]
     vws = vwap_series(bars)
     vw = vws[-1] if vws else None
@@ -576,7 +667,11 @@ def analyze(inp, now, window_open, mood=None):
     det = detect(bars, p, now)
     st = STATE.get(s)
     state, plan = "WATCH", None
-    if det:
+    # plan lock: a GET READY already told you "buy above X, stop Y". A new wiggle must not quietly move X and Y.
+    # The plan stays frozen until it triggers, breaks its stop, or the lock runs out (then a fresh pattern may replace it).
+    locked = bool(st and st.get("locked") and "fired" not in st and p >= st.get("lock_stop", st["stop"])
+                  and time.time() - st["locked"] < C.PLAN_LOCK_SEC)
+    if det and not locked:
         # count how many scans in a row the SAME pattern (same trigger) is seen: one-scan flickers are not setups
         same = st and "fired" not in st and abs(st["trigger"] - det["trigger"]) / det["trigger"] < 0.01
         STATE[s] = dict(det, since=st["since"] if same else time.time(), seen=st.get("seen", 1) + 1 if same else 1)
@@ -589,7 +684,7 @@ def analyze(inp, now, window_open, mood=None):
             STATE[s] = st = dict(prev, since=time.time(), seen=2, fired=time.time())
             state, plan = "TRIGGERED", st
     elif st:
-        if p < st["stop"] or time.time() - st["since"] > 1800:
+        if p < st.get("lock_stop", st["stop"]) or (time.time() - st["since"] > 1800 and not locked):
             STATE.pop(s, None)
         elif p >= st["trigger"]:
             st.setdefault("fired", time.time())
@@ -604,6 +699,8 @@ def analyze(inp, now, window_open, mood=None):
         atr1 = sum(rng) / len(rng) if rng else 0
         if atr1 and entry - stop < atr1:
             stop = round(entry - atr1, 2)      # a stop inside the normal wiggle gets hit by noise, not by a real failure
+        if plan.get("lock_stop"):
+            stop = plan["lock_stop"]           # announced in a GET READY: the stop you were told is the stop you keep
         if entry - stop >= 0.03:
             target = round(entry + 2 * (entry - stop), 2)
             # never chase: the highest price still worth paying (a quarter of the risk above the entry)
@@ -633,7 +730,17 @@ def analyze(inp, now, window_open, mood=None):
     rq = L2.quote(s)             # the REAL best bid/ask from Schwab beats the IEX sample
     if rq:
         q, iex = rq, False
-    spread = (q["ap"] - q["bp"]) / p * 100 if q["ap"] and q["bp"] and p and q["ap"] > q["bp"] else None
+    # execution: is the quote real, what is the TRUE spread, how much of your risk does it eat, does your size fit
+    # the volume, how close is the next LULD halt band (execution.py). A zero / locked / crossed quote is NOT a free fill.
+    qts = None
+    if not rq and q.get("t"):
+        try:
+            qts = parse_t(q["t"]).timestamp()
+        except Exception:
+            qts = None
+    ex = EXE.assess(q, p, bars, now, entry=entry, stop=stop, max_price=max_price, target=target, real=bool(rq),
+                    quote_ts=qts, account=C.ACCOUNT_SIZE, risk_pct=C.RISK_PCT)
+    spread = ex["spread_pct"]
     # the catalyst is graded by type (FDA > contract > vague PR), freshness and SEC confirmation: see pillars.py
     cat = PIL.catalyst_pillar(news_recent, news_all, fund.get("sec") or [], now, parse_t)
     kind = cat["kind"]
@@ -654,12 +761,10 @@ def analyze(inp, now, window_open, mood=None):
     risk_pct = (entry - stop) / p * 100 if plan else None
     add("Valid setup + tight stop", 12 if plan and risk_pct <= 10 else 0, 12,
         "%s, risk %.1f%%" % (plan["setup"], risk_pct) if plan else "no pullback or break pattern yet")
-    if iex:   # the free feed only shows the IEX book, which is often much wider than the real market: neutral, never a block
-        sp_pts = 4 if spread is not None and spread <= 1 else 2
-        sp_txt = ("%.2f%% on IEX only (check your broker)" % spread) if spread is not None else "no IEX quote (check your broker)"
-    else:
-        sp_pts = 4 if spread is not None and spread <= 1 else 2 if spread is not None and spread <= 2 else 0
-        sp_txt = "%.2f%%, bid size %s / ask size %s" % (spread, q["bs"], q["as"]) if spread is not None else "n/a"
+    sp_pts = 0 if spread is None else 4 if spread <= 1 else 2 if spread <= 2 else 0
+    sp_txt = ("%.2f%% %s" % (spread, ex["spread_txt"])) if spread is not None else "unknown: " + ex["quote"]["why"]
+    if not iex and spread is not None and q.get("bs") is not None:
+        sp_txt += ", bid size %s / ask size %s" % (q["bs"], q["as"])
     add("Tight spread", sp_pts, 4, sp_txt)
     vc = 0
     if plan and plan.get("lightvol"):
@@ -690,9 +795,13 @@ def analyze(inp, now, window_open, mood=None):
         blocks.append("offering / dilution news")
     if off:
         blocks.append("SEC offering prospectus filed in the last 10 days")
-    if spread is not None and spread > 2 and not iex:
+    if spread is not None and spread > 2 and ex["spread_src"] == "real":
         blocks.append("spread over 2%")
-    if len(bars) < 20:
+    if ex["hard"]:
+        blocks.append(ex["hard"])
+    # thin = really no tape. A stock that only starts at the open (MYND 12-08, +241%) has < 20 candles for its best
+    # 20 minutes: with real volume behind it, 10 candles are enough for every indicator here.
+    if len(bars) < 10 or (len(bars) < 20 and vol < 200000):
         blocks.append("too few trades on the data feed today (thin stock)")
     if halted:
         blocks.append("no trades for %d minutes (possibly halted)" % idle)
@@ -778,16 +887,23 @@ def analyze(inp, now, window_open, mood=None):
     def ck(name, ok, must, detail, w=0):
         CK.append([name, None if ok is None else bool(ok), must, detail, w])
     # MUST: any fail = no trade
-    ck("Volume 3x+ normal", rvol >= 3, True, "%.1fx" % rvol)
+    # a low float that already traded its whole float today is in play, whatever its recent history looks like
+    tvol = max(vol, fv0 or 0)
+    rot = tvol / (fl * 1e6) if fl and fl < 20 else None
+    ck("Volume 3x+ normal", rvol >= 3 or (rot is not None and rot >= 1), True,
+       "%.1fx" % rvol + (", float traded %.0fx today" % rot if rot is not None and rot >= 1 else ""))
     ck("Above VWAP", vw and p > vw, True, "VWAP $%.2f" % vw if vw else "n/a")
     ck("No offering / dilution", kind != "dilution" and not off, True, "dilution news" if kind == "dilution" else "SEC offering filed" if off else "clean")
     ck("Clean pullback pattern", stable, True, (plan["setup"] if stable else "forming...") if plan else "none yet")
-    ck("Tight stop (8% or less)", plan and risk_pct <= 8, True, "%.1f%%" % risk_pct if plan else "no stop yet")
-    ck("Room to run (1R+ to resistance)", room_r is None or room_r >= 1, True,
-       "%s %.1fR away" % (res_above["label"], room_r) if room_r is not None else "clear")
-    ck("Liquid ($1M+ traded today)", None if dollars is None else dollars >= 1e6, True, "unknown" if dollars is None else "$%.1fM" % (dollars / 1e6))
-    ck("Breakout on a volume surge", bvol, True, "yes" if bvol else "checked at the breakout")
-    ck("Breakout holding (no rejection wick)", hold_ok, True, "yes" if hold_ok else "sellers slammed the breakout")
+    ck("Tight stop (10% or less)", plan and risk_pct <= 10, True, "%.1f%%" % risk_pct if plan else "no stop yet")
+    # Everything below used to be a MUST: together with 3 pillar gates that meant ~1 BUY in 3 weeks. Real momentum
+    # setups are never perfect, so these now cost points instead of killing the trade outright.
+    trig = state == "TRIGGERED"
+    ck("Room to run (1R+ to resistance)", room_r is None or room_r >= 1, False,
+       "%s %.1fR away" % (res_above["label"], room_r) if room_r is not None else "clear", 2)
+    ck("Liquid ($1M+ traded today)", None if dollars is None else dollars >= 1e6, False, "unknown" if dollars is None else "$%.1fM" % (dollars / 1e6), 1)
+    ck("Breakout on a volume surge", bvol if trig else None, False, "yes" if bvol else "no" if trig else "checked at the breakout", 2)
+    ck("Breakout holding (no rejection wick)", hold_ok if trig else None, False, "yes" if hold_ok else "sellers slammed the breakout", 2)
     # volatility + direction: what makes a momentum trade work is a stock that is MOVING UP with real swings,
     # not a perfect headline. Measured from today's candles only.
     lod = min(b["l"] for b in bars) if bars else p
@@ -798,8 +914,8 @@ def analyze(inp, now, window_open, mood=None):
     higher_lows = None if len(lows) < 16 else min(lows[-8:]) > min(lows[-16:-8])
     volatile = day_range >= 8 and atr_pct >= 0.5
     rising = chg >= 5 and higher_lows is not False
-    ck("Volatile & moving up", volatile and rising, True, "%+.0f%% today, %.0f%% range, %.1f%% 1-min swings%s" % (
-        chg, day_range, atr_pct, "" if higher_lows is None else ", higher lows" if higher_lows else ", LOWER lows"))
+    ck("Volatile & moving up", volatile and rising, False, "%+.0f%% today, %.0f%% range, %.1f%% 1-min swings%s" % (
+        chg, day_range, atr_pct, "" if higher_lows is None else ", higher lows" if higher_lows else ", LOWER lows"), 2)
     # core pillars are hard gates: a big float or an analyst note never reaches the alert feed
     gate = [x for x in PV["list"] if x["key"] in C.MUST_PILLARS]
     gate_bad = [x for x in gate if x["ok"] is False or (x["key"] == "catalyst" and x["ok"] is not True)]
@@ -816,7 +932,17 @@ def analyze(inp, now, window_open, mood=None):
     ck("Buyers in control (last 10 min)", None if press is None else press >= 1.2, False, "n/a" if press is None else "%.1fx up vs down volume" % press, 2)
     ck("5-minute trend up", tf5, False, {True: "yes", False: "no", None: "not enough data"}[tf5], 2)
     if L2.enabled:
-        ck("Order book with you (Level 2)", bk[0], False, bk[1], 2)
+        ck("Order flow with you (live tape)" if getattr(L2, "flow", False) else "Order book with you (Level 2)", bk[0], False, bk[1], 2)
+    # execution, judged like a pro: the spread against YOUR stop distance, your size against the tape, the halt band
+    ck("Spread small vs your stop (<20% of risk)", ex["spread_ok"] if plan else None, False,
+       ("%.2f%% = %d%% of the stop distance (%s)" % (ex["spread_pct"], round(ex["spread_r"] * 100), ex["spread_txt"]))
+       if ex["spread_r"] is not None else ("no plan yet" if not plan else "spread unknown: " + ex["quote"]["why"]), 2)
+    if ex["part_pct"] is not None:
+        ck("Your size fits the volume (<10% of 1-min)", ex["size_ok"], False,
+           "%s shares = %.0f%% of %s shares/min" % ("{:,}".format(ex["shares"]), ex["part_pct"], "{:,}".format(ex["per_min"])), 1)
+    if ex["luld"]:
+        ck("Room before a halt band (LULD)", not ex["near_band"], False,
+           "upper band $%.2f (+%.1f%%), %d%% band" % (ex["luld"]["up"], ex["luld"]["dist_up_pct"], ex["luld"]["pct"]), 1)
     hs = SETUP_HIST.get(plan["setup"]) if plan else None
     if hs and hs["n"] >= 8:
         ck("This setup has an edge (past results)", hs["r"] > 0, False, "%dW/%dL, %+.1fR over %d trades" % (hs["w"], hs["n"] - hs["w"], hs["r"], hs["n"]), 2)
@@ -837,14 +963,15 @@ def analyze(inp, now, window_open, mood=None):
     weak_txt = "not strong enough: missing " + (", ".join(x.lower() for x in live_fail[:3]) or "too many points") + (
         " (float %.0fM is big, so everything else must line up)" % fl if fl is not None and "Low float (under 20M)" in soft_fail else "")
     penalty = sum(c[4] for c in CK if not c[2] and c[1] is False)
-    allowed = 1 if hs and hs["n"] >= 8 and hs["r"] <= 0 else 2     # a setup that has been losing gets stricter
+    allowed = C.SOFT_ALLOWED - (1 if hs and hs["n"] >= 8 and hs["r"] <= 0 else 0)   # a setup that has been losing gets stricter
     strong = penalty <= allowed
     passed = sum(1 for c in CK if c[1])
 
     tl = trades_today(now)
-    lost_here = any(t["sym"] == s and t.get("closed") and t["r"] < 0 for t in tl)
+    # a scratch (-0.05R) is not a loss: only real losses count toward the daily limit and the no-revenge rule
+    lost_here = any(t["sym"] == s and t.get("closed") and t["r"] <= -C.LOSS_MIN_R for t in tl)
     n_here = sum(1 for t in tl if t["sym"] == s)
-    losses = sum(1 for t in tl if t.get("closed") and t["r"] < 0)
+    losses = sum(1 for t in tl if t.get("closed") and t["r"] <= -C.LOSS_MIN_R)
     real_blocks = [b for b in blocks if "window" not in b]
     if losses >= C.MAX_LOSSES:
         real_blocks.append("%d losing trades today: daily limit reached, stop trading" % losses)
@@ -889,6 +1016,27 @@ def analyze(inp, now, window_open, mood=None):
         sig = "NO TRADE" if real_blocks else "WAIT"
         reason = real_blocks[0] if real_blocks else ("waiting for: " + must_pre[0].lower()) if must_pre else "waiting for a clean pullback"
     blocks = blocks + [b for b in real_blocks if b not in blocks]
+
+    # ---- conviction: ONE number for "how sure", built from everything above, with every piece shown
+    cv = conviction(dict(sym=s, pv_score=PV["score"], pv_grade=PV["grade"], penalty=penalty, allowed=allowed, bt=bt, hs=hs,
+                         press=press, tf5=tf5, rv15=rv15, room_r=room_r, plan=plan, late=late_morning, mood=mood, ex=ex,
+                         blocked=real_blocks[0] if real_blocks else None))
+    size = "full" if cv["score"] >= C.FULL_SIZE_MIN and not ex["half"] else "half"   # unverified spread = half size
+    if sig == "BUY NOW" and size == "half":
+        sig = "BUY HALF"           # it qualifies, but the evidence is thinner: same plan, half the shares
+    # ---- commitment: a loaded plan does not flip to WAIT on one bad tick, and its prices are frozen once announced
+    cur = STATE.get(s)
+    if cur is not None and plan is cur:
+        if cur.get("last_sig") == "GET READY" and sig == "WAIT":
+            cur["demote"] = cur.get("demote", 0) + 1
+            if cur["demote"] < C.DEMOTE_SCANS:
+                sig, reason = "GET READY", "still loaded (wobble: %s, %d/%d scans)" % (reason, cur["demote"], C.DEMOTE_SCANS)
+        else:
+            cur["demote"] = 0
+        if sig == "GET READY":
+            cur.setdefault("locked", time.time())
+            cur.setdefault("lock_stop", stop)
+        cur["last_sig"] = sig
 
     # ---- trade lock: once a BUY is called, the plan is FROZEN and the app manages the trade (no flip-flopping)
     tr = next((t for t in reversed(tl) if t["sym"] == s), None)
@@ -967,10 +1115,30 @@ def analyze(inp, now, window_open, mood=None):
         tip("warn", "Heavy selling on the pullback", "Wait for the breakout to come with strong volume.")
     if plan and risk_pct and risk_pct > 6:
         tip("warn", "Wide stop (%.1f%%)" % risk_pct, "Use fewer shares. The share calculator already adjusts for it.")
-    if spread is not None and iex and spread > 2:
-        tip("warn", "Check the real spread", "The free feed shows %.1f%%. If your broker shows more than 1-2%%, skip it." % spread)
+    qs = ex["quote"]["state"]
+    if ex["spread_src"] == "real" and qs in ("locked", "crossed"):
+        tip("bad", "Market %s" % qs, "The REAL bid and ask are %s: a fast market or a halt is coming. Don't send orders until it clears." % qs)
+    elif qs != "ok":
+        tip("warn", "Quote not usable (%s)" % qs.replace("_", "-"),
+            "%s. A zero, locked or empty spread on the free feed means UNKNOWN, not free. %s Check Level 2 in your broker." % (
+                ex["quote"]["why"].capitalize(),
+                ("From the trades it looks like about %.2f%%." % ex["est_pct"]) if ex["est_pct"] is not None else "The trades don't tell it either."))
+    if ex["spread_r"] is not None and ex["spread_r"] > 0.20:
+        tip("bad" if ex["spread_r"] > 0.35 else "warn", "Spread eats %d%% of your risk" % round(ex["spread_r"] * 100),
+            "About $%.3f a share in and again out, with a stop only $%.2f away. Wait for a tighter spread or a wider, real stop." % (
+                ex["spread_usd"], entry - stop if entry and stop else 0))
     elif spread is not None and spread > 1:
         tip("warn", "Wide spread (%.1f%%)" % spread, "Limit orders only, never market orders.")
+    if ex["size_ok"] is False:
+        tip("warn", "Your order is %.0f%% of a minute's volume" % ex["part_pct"],
+            "%s shares vs %s traded per minute: you will move the price. Use fewer shares (%s max)." % (
+                "{:,}".format(ex["shares"]), "{:,}".format(ex["per_min"]), "{:,}".format(ex["per_min"] // 10)))
+    if ex["near_band"]:
+        tip("warn", "Halt band at $%.2f" % ex["luld"]["up"],
+            "Only %.1f%% above: a 5-minute LULD halt can freeze you in right after the buy. It reopens anywhere." % ex["luld"]["dist_up_pct"])
+    elif ex["tgt_over_band"]:
+        tip("warn", "Target above the halt band", "The target $%.2f is past the LULD band $%.2f: it needs a halt-up first. Sell half before the band." % (
+            target, ex["luld"]["up"]))
     if fund.get("country") in RISKY_COUNTRIES:
         tip("warn", "Based in %s" % fund["country"], "Small caps from this region have had sudden crashes. Small size, quick profits.")
     mc = fund.get("mcap")
@@ -982,6 +1150,8 @@ def analyze(inp, now, window_open, mood=None):
     if 630 <= m < 660 and window_open:
         tip("warn", "Late morning", "After 10:30 New York time momentum usually fades. Be pickier.")
     T.sort(key=lambda t: {"bad": 0, "good": 1, "warn": 2}[t[0]])
+    verdict = decision_card(dict(sig=sig, reason=reason, cv=cv, size=size, plan=plan, entry=entry, stop=stop, max_price=max_price,
+                                 tips=T, soft_fail=soft_fail, real_blocks=real_blocks, must_pre=must_pre, tr=tr))
     r0 = (tr["entry"] - tr["stop0"]) if tr and tr.get("stop0") is not None and entry == tr["entry"] else (entry - stop) if entry and stop else None
     rr = round((target - entry) / r0, 1) if target and entry and r0 and r0 > 0 else None
 
@@ -1016,7 +1186,11 @@ def analyze(inp, now, window_open, mood=None):
                 fund={k: fund.get(k) for k in ("loaded", "sources", "name", "country", "sector", "industry", "employees", "summary", "website",
                                                "mcap", "hi52", "lo52", "float", "float_src", "shares", "short_pct", "short_ratio",
                                                "inst_pct", "insider_pct", "earnings", "avg10")},
-                rules=R, news=news_all, news_kind=kind, explain=explain,
+                rules=R, news=news_all, news_kind=kind, explain=explain, conviction=cv["score"], verdict=verdict, execution=ex, exec_line=EXE.line(ex),
+                press=None if press is None else round(press, 2), tf5=tf5, day_range=round(day_range, 1), atr_pct=round(atr_pct, 2),
+                lod=round(lod, 2), ext_vwap=None if ext is None else round(ext, 1), risk_pct=None if risk_pct is None else round(risk_pct, 1),
+                pm_high=round(max(pm), 2) if pm else None, prev_high=daily[-1]["h"] if daily else None,
+                prev_close=inp.get("prev_close"),
                 book_line=book["headline"] if book and book.get("ok") and book.get("fresh") else None,
                 candles=[[int(parse_t(b["t"]).timestamp() * 1000), round(b["o"], 4), round(b["h"], 4), round(b["l"], 4), round(b["c"], 4), b["v"]] for b in tail],
                 vwap_s=[v and round(v, 4) for v in vws[-60:]], ema_s=[round(v, 4) for v in emas[-60:]])
@@ -1423,7 +1597,7 @@ def fetch_live():
         q = sn.get("latestQuote") or {}
         out.append(dict(sym=s, price=price, prev_close=prev, bars=bars, avg_vol=avg_vol, hist=hist, daily=daily, src=src,
                         fund=fundamentals(s), yq=YQ.get(s), news=nm.get(s, []),
-                        quote=dict(ap=q.get("ap"), bp=q.get("bp"), **{"as": q.get("as"), "bs": q.get("bs")}), last_t=last_t, px_src=px_src))
+                        quote=dict(ap=q.get("ap"), bp=q.get("bp"), t=q.get("t"), **{"as": q.get("as"), "bs": q.get("bs")}), last_t=last_t, px_src=px_src))
     return out
 
 def live_candle(bars, price, last_t):
@@ -1552,8 +1726,10 @@ NOTIFIER = Notifier()
 ALERTS = AlertManager(NOTIFIER)
 RESULT = dict(stocks=[], trades=None, error=None, updated=None, mode="DEMO" if DEMO else "LIVE", win_start=0, win_end=0, window_open=False,
               session="", feed="synthetic" if DEMO else FEED, mood=None, alerts=[], notify={},
-              settings=dict(account=C.ACCOUNT_SIZE, risk_pct=C.RISK_PCT, iex=FEED == "iex"))
+              settings=dict(account=C.ACCOUNT_SIZE, risk_pct=C.RISK_PCT, iex=FEED == "iex", full_min=C.FULL_SIZE_MIN))
 LOCK = threading.Lock()
+PUSH = threading.Condition()   # notified after every scan: the dashboard stream (/api/stream) sends the new result at once
+SEQ = [0]
 HEALTH = dict(last_ok=0.0, started=time.time())
 STOP = threading.Event()
 _SHUTDOWN = [None]     # set in main(): stops the web server so the process exits
@@ -1636,6 +1812,9 @@ def scan_loop():
             RESULT["l2"] = L2.public_status()
             RESULT["fast"] = dict(FAST, live=bool(L2.enabled and not DEMO and L2.public_status()["live"]))
             RESULT["backtest"] = BT["meta"]
+        with PUSH:
+            SEQ[0] += 1
+            PUSH.notify_all()
         if C.RUN_UNTIL and not DEMO:
             today = market_state(now).get("today")
             if now.time() >= C.RUN_UNTIL or today is None:
@@ -1700,6 +1879,8 @@ class H(BaseHTTPRequestHandler):
             with LOCK:
                 body = json.dumps(RESULT, default=str).encode()
             return self._send(200, body, "application/json")
+        if path == "/api/stream":
+            return self._stream()
         if path == "/api/book":
             q = urllib.parse.parse_qs(self.path.partition("?")[2])
             sym = (q.get("sym") or [""])[0].upper()
@@ -1716,6 +1897,33 @@ class H(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             return self._send(200, load_html().encode(), "text/html; charset=utf-8")
         self._send(404, b"Not found", "text/plain")
+
+    def _stream(self):
+        """Server-Sent Events: push every scan result the moment it is ready (no 3-second polling delay)."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")       # behind nginx: don't buffer the stream
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        seen = -1
+        try:
+            while not STOP.is_set():
+                with PUSH:
+                    if SEQ[0] == seen:
+                        PUSH.wait(15)
+                    cur = SEQ[0]
+                if cur != seen:
+                    seen = cur
+                    with LOCK:
+                        body = json.dumps(RESULT, default=str)
+                    self.wfile.write(("data: " + body + "\n\n").encode())
+                else:
+                    self.wfile.write(b": ping\n\n")        # keeps proxies and the browser from closing an idle stream
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        self.close_connection = True
 
     def do_POST(self):
         """Only one action: finish the Schwab login from the dashboard (paste the address the browser landed on)."""
@@ -1824,6 +2032,9 @@ def main():
     startup_check()
     if DEMO:
         log.info("Level 2: demo order books (fake).")
+    elif getattr(L2, "flow", False):
+        log.info("Level 2: no Schwab, using the FREE live order flow instead (Alpaca %s trades + quotes, up to %d stocks).",
+                 FEED.upper(), int(C.FLOW_MAX_SYMBOLS))
     elif not L2.auth.configured:
         log.info("Level 2: off. Add SCHWAB_APP_KEY / SCHWAB_APP_SECRET to .env for the real order book (README.md > Level 2).")
     elif not L2.auth.connected:

@@ -342,18 +342,26 @@ class AlertManager:
                 continue
             if o.get("price") and abs(s["price"] / o["price"] - 1) > 0.04:
                 continue          # the price moved away since the AI looked: wait for a fresh opinion
+            if o.get("overruled") or ai_judge.hard_blocks(s):
+                continue          # the bot's hard rules say no: an AI "watch" would only be noise
+            trig = o.get("trigger") or 0
+            if not trig or s["price"] > trig * 1.02 or (s.get("vwap") and trig < s["vwap"]):
+                continue          # no concrete level, already ran past it, or the "level" is still under VWAP
             if self._emit("%s:%s:watch" % (d, s["sym"]), "ready", self._watch_title(s, o), self._watch_body(s, o), 4, ["eyes"]):
                 watched.append(s["sym"])
 
     @staticmethod
     def _watch_title(s, o):
-        lvl = " · key %s" % usd(o["level"]) if isinstance(o.get("level"), (int, float)) and o["level"] > 0 else ""
-        return "%s %s %s %s · AI %d%s" % ("✅ TARGET" if o["verdict"] == "TAKE" else "👀 WATCH", s["sym"], usd(s["price"]),
-                                         "%+.0f%%" % s["chg"], o["confidence"], lvl)
+        return "%s %s %s · buy > %s · stop %s · AI %d" % ("✅ TARGET" if o["verdict"] == "TAKE" else "👀 WATCH", s["sym"],
+                                                         usd(s["price"]), usd(o["trigger"]), usd(o.get("stop")), o["confidence"])
 
     @staticmethod
     def _watch_body(s, o):
-        L = [o.get("why", "")[:200], "Risk: " + o.get("risk", "")[:100]]
+        L = ["Only if it breaks %s. Stop %s (-%.1f%%). Not above it = no trade." % (
+                 usd(o["trigger"]), usd(o.get("stop")), 100 * (o["trigger"] - (o.get("stop") or 0)) / o["trigger"]),
+             o.get("why", "")[:200], "Risk: " + o.get("risk", "")[:100]]
+        if s.get("conviction") is not None:
+            L.append("Bot conviction %d/100 (%s)" % (s["conviction"], (s.get("verdict") or {}).get("level", "?")))
         if s.get("entry"):
             L.append("Bot plan: %s · entry %s · stop %s · target %s" % (s.get("setup") or "", usd(s["entry"]), usd(s["stop"]), usd(s["target"])))
         else:
@@ -459,6 +467,12 @@ class AlertManager:
             "RVOL %.0fx" % s["rvol"] if s.get("rvol") else "",
             ("Float %.2fM" if fm < 1 else "Float %.1fM") % fm if fm is not None else "Float ?",
             "%+.0f%%" % s["chg"] if s.get("chg") is not None else "") if x))
+        v = s.get("verdict") or {}
+        if v.get("score") is not None:
+            L.append("🎯 Conviction %d/100 %s · %s size%s" % (v["score"], v["level"], v["size"].upper(),
+                     " · cancel below %s by %s NY" % (usd(v["cancel_below"]), v["expires"]) if s["signal"] == "GET READY" and v.get("expires") else ""))
+            if v.get("yes") or v.get("no"):
+                L.append(" · ".join(["✔ " + y for y in v.get("yes", [])[:2]] + ["✖ " + n for n in v.get("no", [])[:2]]))
         rec, bt, parts = s.get("setup_rec"), s.get("bt"), []
         if bt and bt.get("n"):
             parts.append("Backtest %s: %d trades · %d%% win · %+.2fR avg%s" % (
@@ -470,11 +484,15 @@ class AlertManager:
         warn = [t[1] for t in s.get("tips") or [] if t[0] in ("bad", "warn")][:2]
         if warn:
             L.append("⚠ " + " · ".join(warn))
+        if s.get("exec_line"):
+            L.append("💧 " + s["exec_line"])
         if s.get("book_line"):
             L.append("L2: " + s["book_line"])
-        ai = ALERTS_AI[0] and ai_judge.line(ALERTS_AI[0].get(s["sym"], max_age=300))
+        o = ALERTS_AI[0] and ALERTS_AI[0].get(s["sym"], max_age=300)
+        ai = ai_judge.line(o)
         if ai:
-            L.append(ai)
+            agree = {"TAKE": "Bot + AI AGREE", "WATCH": "AI wants the break first", "SKIP": "AI DISAGREES (bot rules decide)"}.get(o["verdict"])
+            L.append(ai + ("\n   " + agree if agree else ""))
         if s.get("news"):
             L.append("📰 " + s["news"][0]["h"][:90])
         if s.get("fired") and s["signal"] != "GET READY":

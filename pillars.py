@@ -31,6 +31,7 @@ REFERENCES (what the thresholds are based on)
 Education only, not financial advice.
 """
 import re
+import config as C
 from datetime import datetime, time as dtime
 
 WEIGHTS = {"catalyst": 25, "rvol": 25, "float": 20, "volume": 15, "price": 15}   # sums to 100
@@ -97,7 +98,7 @@ def price_pillar(p, daily, bars, prev_close):
     why = ("Cheap enough to move fast in %% terms, liquid enough to fill cleanly." if base >= 80 else
            "Under $2 spreads and fake moves eat you; over $20 small caps move slower in %%." if base else
            "Outside the $2-20 zone where momentum small caps work best.")
-    return dict(key="price", name="Price $2-20", ok=2 <= p <= 20, score=score, value="$%.2f" % p, tier=tier,
+    return dict(key="price", name="Price $2-20", ok=C.PRICE_MIN <= p <= C.PRICE_MAX, score=score, value="$%.2f" % p, tier=tier,
                 indicators=ind, why=why.replace("%%", "%"), ref="[RC] price $2-20; ATR = daily range potential")
 
 

@@ -63,15 +63,49 @@ A 86 · Micro pullback · RVOL 126x · Float 0.69M · +30%
 ⚠ Micro-cap ($20M) · Late morning
 ⏱ broke 09:58:13 · sent 09:58:18 (+5s) · Schwab live tape
 ```
-**Core pillars are hard gates** (`MUST_PILLARS=price,float,rvol`): a big float, a stock outside $2-20 or RVOL under 5x is NO TRADE, never GET READY or BUY. An unknown float (data blocked) doesn't block. **The catalyst is not a gate:** the bot trades volatile stocks moving up on clean pullbacks, news or not. A strong headline is a bonus, any other headline is neutral, no news costs 1 point, bad news (failed trial, bankruptcy, delisting...) costs 2, dilution still blocks. Every signal must also pass **Volatile & moving up**: up 5%+, an 8%+ range today, 1-minute candles swinging 0.5%+ of price, and no lower lows over the last 16 minutes. Add `,catalyst` to `MUST_PILLARS` to demand a strong headline again, or set `MUST_PILLARS=` for weighted scoring only.
+**Only a few things are hard gates**: price $2-20 and float (`MUST_PILLARS=price,float`), plus volume 3x+ normal, above VWAP, no dilution, a clean pullback and a stop of 10% or less. Everything else (room to run, liquidity, breakout volume, rejection wick, volatility, 5-min trend...) is weighted: key items cost 2 points, minor ones 1, and a BUY is allowed with up to `SOFT_ALLOWED=5` points missing. Real setups are never perfect: the old rules (11 hard checks + 3 pillar gates + only 2 points of slack) gave about 1 BUY in 3 weeks. An unknown float (data blocked) doesn't block. **The catalyst is not a gate:** the bot trades volatile stocks moving up on clean pullbacks, news or not. A strong headline is a bonus, any other headline is neutral, no news costs 1 point, bad news (failed trial, bankruptcy, delisting...) costs 2, dilution still blocks. **Volatile & moving up** is worth 2 points: up 5%+, an 8%+ range today, 1-minute candles swinging 0.5%+ of price, and no lower lows over the last 16 minutes. Add `,catalyst` to `MUST_PILLARS` to demand a strong headline again, or set `MUST_PILLARS=` for weighted scoring only.
+
+### One committed answer per stock (no flip-flopping)
+- **Conviction 0-100** on every stock, built from everything the bot knows, with every point shown on the dashboard
+  ("Final decision" card): pillars (35) + checklist margin (20) + backtest edge (20) + your live record (±5) + tape:
+  buying pressure, 5-min trend, fresh volume (10) + room to resistance (5) + AI opinion (±10), minus late morning / weak
+  market. A broken hard rule makes it **0 · BLOCKED**: no mixed messages.
+- **Conviction sets the size**: a qualifying BUY at `FULL_SIZE_MIN=70`+ is 🟢 BUY (full size), below it 🟢 BUY ½ SIZE.
+  Thinner evidence means fewer shares, not "maybe".
+- **Frozen plans**: once a stock is GET READY, its trigger and stop are locked for `PLAN_LOCK_SEC=600` seconds, until it
+  triggers or breaks the stop (then you get CANCEL PLAN). The entry no longer drifts with every wiggle.
+- **No flicker**: a GET READY only drops back to WAIT if the reason holds for `DEMOTE_SCANS=3` scans in a row.
+- Every alert carries a decision line: `🎯 Conviction 78/100 HIGH · FULL size · cancel below $3.80 by 10:12 NY`
+  plus the top reasons for (✔) and against (✖), and whether the bot and the AI agree.
+
+### Execution check: can you really get the fill? (spread, size, halts)
+The chart can be perfect and the trade still bad if the fill is bad. For every stock the bot now checks, like a pro:
+- **Is the quote real?** The free IEX quote is often empty, one-sided, **locked (bid = ask, "spread zero")**, crossed
+  or old on small caps. That means **unknown, never free**. On a real Level 2 quote, locked/crossed = fast market or a
+  coming halt: NO TRADE until it clears.
+- **The true spread**, from the best source: Schwab Level 2 (real) > a tight IEX quote (a ceiling: the real spread is
+  never wider) > **estimated from the trades** (the bid-ask bounce in the 1-minute candles, Abdi-Ranaldo estimator).
+- **Spread vs your stop, not vs price.** 5c on a $5 stock is "1%", but with a 15c stop it is a third of your risk gone
+  at the click. Over 20% of the risk costs points; over `SPREAD_MAX_R=0.35` (real) or `SPREAD_MAX_R_EST=0.40`
+  (estimated, both short and long estimates must agree) it is **NO TRADE: stop too tight for this stock**.
+- **Your size vs the volume**: your shares (from `ACCOUNT_SIZE`/`RISK_PCT`) as % of a minute's volume. Over 10% you
+  move the price yourself.
+- **LULD halt band**: price within 2% under the band = a 5-minute halt can freeze you right after the buy; a target
+  above the band needs a halt-up first.
+- **Spread not verified** (no Level 2 and no tight IEX quote) = **half size at most**. Connect Schwab (section 2b) for
+  the real book and full-size trades.
+- Alerts get a line like `💧 Spread 0.39% = 13% of risk (real) · size 4% of 1-min vol · halt band +9.2%`.
 
 ### AI second opinion (Gemini)
 Put a free Google Gemini key in `.env` (`GEMINI_API_KEY=...`, from aistudio.google.com). During the window, the AI reads
 the day's hottest stocks like a trader: the last 30 one-minute candles, VWAP, float, volume, headlines, SEC flags and
 the bot's own rules. It answers **TAKE / WATCH / SKIP**, a confidence, one sentence why, the **key price** and the main risk.
 - Every BUY / GET READY alert gets a `🤖 AI ...` line.
-- **👀 WATCH alerts**: when the AI rates a stock in play as a target (confidence 70+), you get it on your phone even if the
-  strict rules haven't fired yet: "look at that stock, here's the level". Max 5 a day, once per stock (`AI_MAX_WATCH`).
+- **👀 WATCH alerts are an exact if-then**: `👀 WATCH NTHI $3.13 · buy > $3.24 · stop $3.00 · AI 80`. The AI must give a
+  trigger above the price (within ~5%) and a stop (10% max), or its answer counts as SKIP. Max 5 a day (`AI_MAX_WATCH`).
+- **The bot's hard rules always win**: price outside $2-20, dilution, halts, below VWAP with no reclaim... the AI's answer
+  is overruled to SKIP (shown as `[overruled: ...]`) and no WATCH alert is sent. It now sees much more: 5-minute candles,
+  pre-market / yesterday's high, buying pressure, 15-min volume, room to resistance, the setup's backtest and the bot's conviction.
 - It runs in the background, so it never slows a BUY alert. It's an opinion, not a signal: it can't see the future.
 
 ---
