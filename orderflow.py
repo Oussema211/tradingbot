@@ -38,6 +38,7 @@ class OrderFlow:
         self.lock = threading.RLock()
         self.q, self.tape, self.side_prev = {}, {}, {}
         self.want, self.subbed = [], set()
+        self.cap = int(C.FLOW_MAX_SYMBOLS)   # shrinks by itself if the free plan says "symbol limit exceeded"
         self.status, self.err, self.last_msg, self.n_msgs = "off", None, 0, 0
         self.on_tick = None
 
@@ -53,7 +54,7 @@ class OrderFlow:
 
     def watch(self, syms):
         with self.lock:
-            self.want = list(dict.fromkeys(s for s in syms if s))[:int(C.FLOW_MAX_SYMBOLS)]
+            self.want = list(dict.fromkeys(s for s in syms if s))[:self.cap]
 
     def start(self, stop_event, notifier=None):
         self.stop = stop_event
@@ -140,6 +141,11 @@ class OrderFlow:
                 self.err = "Alpaca stream error %s: %s" % (m.get("code"), m.get("msg"))
                 if m.get("code") in (402, 404, 406, 409):      # auth failed / not allowed / connection limit
                     raise ConnectionError(self.err)
+                if m.get("code") == 405:      # symbol limit: the subscribe was refused, so the tape was silently dead.
+                    with self.lock:           # Watch fewer symbols and reconnect clean (the best stocks come first).
+                        self.cap = max(5, int(min(self.cap, len(self.want) or self.cap) * 0.6))
+                        self.want = self.want[:self.cap]
+                    raise ConnectionError(self.err + " -> now watching the top %d" % self.cap)
                 log.warning(self.err)
             elif t == "subscription":
                 with self.lock:

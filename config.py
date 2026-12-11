@@ -94,7 +94,7 @@ NTFY_TOPIC = env("NTFY_TOPIC")
 NTFY_SERVER = env("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
 NTFY_TOKEN = env("NTFY_TOKEN")
 DISCORD_WEBHOOK = env("DISCORD_WEBHOOK_URL")
-ALERT_LEVEL = env("ALERT_LEVEL", "buy").lower()  # ready = GET READY + BUY, buy = only BUY signals
+ALERT_LEVEL = env("ALERT_LEVEL", "ready").lower()  # ready = GET READY + BUY, buy = only BUY signals
 ALERT_MIN_SCORE = int(env_float("ALERT_MIN_SCORE", 60))
 # Hard gates: a stock failing any of these pillars is NO TRADE (never GET READY or BUY). Empty = old weighted behavior.
 # Keys: price, float, rvol, volume, catalyst. An unknown float (data blocked) doesn't block.
@@ -114,6 +114,10 @@ MUTE_BELOW_R = env_float("MUTE_BELOW_R", -0.10)
 # Conviction 0-100 (pillars + checklist margin + backtest edge + live record + tape + room + AI + time/market).
 # A qualifying BUY at or above FULL_SIZE_MIN is a full-size BUY NOW; below it, BUY HALF (same plan, half the shares).
 FULL_SIZE_MIN = int(env_float("FULL_SIZE_MIN", 70))
+# Below this conviction there is no GET READY or BUY at all (WAIT instead); WEAK_MARKET_EXTRA is added on red days.
+# OFF (0) by default: a 2026-12-10 backtest (21 days) showed a floor of 55 cut more winners than losers
+# (+5.9R / 88 trades without it, -0.2R / 43 trades with it). Starting at 10:00 instead of 09:30 was worse still (-5.1R).
+MIN_CONVICTION = int(env_float("MIN_CONVICTION", 0))
 # Once a GET READY is called, its trigger and stop are FROZEN for this long (or until it triggers / breaks the stop).
 # Before: a new pullback every few seconds moved the entry (VEEA 8.77 -> 8.90 -> 9.47 -> 9.51 in 4 minutes).
 PLAN_LOCK_SEC = int(env_float("PLAN_LOCK_SEC", 600))
@@ -137,7 +141,9 @@ GEMINI_KEY = env("GEMINI_API_KEY")
 GEMINI_MODEL = env("GEMINI_MODEL", "gemini-2.5-flash")
 AI_WATCH_ALERTS = env_bool("AI_WATCH_ALERTS", True)      # phone alert "WATCH <stock>" when the AI rates a stock in play as a target
 AI_WATCH_MIN = int(env_float("AI_WATCH_MIN", 70))         # minimum AI confidence for that alert
-AI_MAX_WATCH = int(env_float("AI_MAX_WATCH", 5))          # at most this many WATCH alerts a day (one per stock)
+AI_WATCH_BOT_MIN = int(env_float("AI_WATCH_BOT_MIN", 60))  # ...AND the bot's own conviction must be at least this
+WEAK_MARKET_EXTRA = int(env_float("WEAK_MARKET_EXTRA", 15)) # SPY/QQQ/IWM falling: every alert needs this much more conviction
+AI_MAX_WATCH = int(env_float("AI_MAX_WATCH", 5))         # at most this many WATCH alerts a day (one per stock)
 AI_MIN_CHG = env_float("AI_MIN_CHG", 10)                  # only stocks up this much % today are sent to the AI
 AI_REFRESH_SEC = int(env_float("AI_REFRESH_SEC", 180))    # a fresh opinion per stock at most every 3 minutes
 AI_MAX_CALLS = int(env_float("AI_MAX_CALLS", 200))        # daily cap on AI calls (cost / free-tier guard)

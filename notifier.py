@@ -344,11 +344,19 @@ class AlertManager:
                 continue          # the price moved away since the AI looked: wait for a fresh opinion
             if o.get("overruled") or ai_judge.hard_blocks(s):
                 continue          # the bot's hard rules say no: an AI "watch" would only be noise
+            # The AI alone is not enough: on 2026-12-10 it rated MOBX/GLUE/RENT/SHMD 70-85 while the bot's own conviction
+            # was LOW (34-54) on a falling market. Both must agree, and a weak market needs a stronger bot score.
+            need = C.AI_WATCH_BOT_MIN + (C.WEAK_MARKET_EXTRA if mood and mood.get("tone") == "bad" else 0)
+            if (s.get("conviction") or 0) < need:
+                continue
             trig = o.get("trigger") or 0
             if not trig or s["price"] > trig * 1.02 or (s.get("vwap") and trig < s["vwap"]):
                 continue          # no concrete level, already ran past it, or the "level" is still under VWAP
             if self._emit("%s:%s:watch" % (d, s["sym"]), "ready", self._watch_title(s, o), self._watch_body(s, o), 4, ["eyes"]):
                 watched.append(s["sym"])
+                if s["sym"] not in self.armed:      # a WATCH gets a follow-up too: BUY, SKIP, TOO LATE, CANCEL or EXPIRED
+                    stp = o.get("stop") or s.get("stop") or 0
+                    self.armed[s["sym"]] = dict(stop=stp, trigger=trig, t=time.time(), kind="WATCH")
 
     @staticmethod
     def _watch_title(s, o):
@@ -371,10 +379,94 @@ class AlertManager:
                                          ("Float %.1fM" % fm) if fm is not None else "Float ?",
                                          "VWAP %s" % usd(s["vwap"]) if s.get("vwap") else "",
                                          "HOD %s" % usd(s["hod"]) if s.get("hod") else "") if x))
+        ind = AlertManager._ind(s)
+        if ind:
+            L.append(ind)
         if s.get("news"):
             L.append("📰 " + s["news"][0]["h"][:90])
-        L.append("AI opinion, not a signal: you decide, stop before you buy.")
+        L.append("I'll follow up when it breaks %s (BUY or SKIP + why), or cancel it." % usd(o["trigger"]))
         return "\n".join(L)
+
+    @staticmethod
+    def _ind(s):
+        """Every indicator the bot reads, on one line: no need to open the chart to know where it stands."""
+        p, vw, e9 = s.get("price"), s.get("vwap"), s.get("ema9")
+        up, dn = "↑", "↓"
+        parts = []
+        if vw and p:
+            parts.append("VWAP %s %s%+.1f%%" % (usd(vw), up if p >= vw else dn, (p / vw - 1) * 100))
+        if e9 and p:
+            parts.append("EMA9 %s %s" % (usd(e9), up if p >= e9 else dn))
+        if s.get("macd") is not None:
+            parts.append("MACD %s" % ("+" if s["macd"] else "-"))
+        if s.get("rvol"):
+            parts.append("RVOL %.0fx%s" % (s["rvol"], " (15m %.1fx)" % s["rv15"] if s.get("rv15") is not None else ""))
+        if s.get("press") is not None:
+            parts.append(("Buyers %.1fx" if s["press"] >= 1 else "Sellers %.1fx") % (s["press"] if s["press"] >= 1 else 1 / max(s["press"], 0.01)))
+        if s.get("tf5") is not None:
+            parts.append("5m trend %s" % (up if s["tf5"] else dn))
+        if s.get("hod") and p:
+            parts.append("HOD %s (%+.1f%%)" % (usd(s["hod"]), (p / s["hod"] - 1) * 100))
+        nr, ns = s.get("next_res"), s.get("next_sup")
+        if nr:
+            parts.append("Res %s" % usd(nr["price"]))
+        if ns:
+            parts.append("Sup %s" % usd(ns["price"]))
+        if s.get("day_range") is not None:
+            parts.append("Range %.0f%% · 1m swing %.1f%%" % (s["day_range"], s.get("atr_pct") or 0))
+        return ("📈 " + " · ".join(parts)) if parts else ""
+
+    @staticmethod
+    def _misses(s, n=3):
+        """The checks that failed, worst first: the concrete reasons behind a SKIP."""
+        ck = [c for c in s.get("checks") or [] if c[1] is False]
+        ck.sort(key=lambda c: (not c[2], -(c[4] if len(c) > 4 else 0)))
+        return ["%s (%s)" % (c[0], c[3]) for c in ck[:n]]
+
+    def _resolve(self, d, s, a):
+        """A plan we alerted on (READY or WATCH) ALWAYS gets one final word: SKIP, TOO LATE, CANCEL or EXPIRED.
+        (BUY is sent by the normal BUY path and clears the plan.) Returns True when the plan is finished."""
+        sym, p, sig, now = s["sym"], s["price"], s["signal"], time.time()
+        k = "%s:%s:%s:%s" % (d, sym, a["kind"].lower(), a["trigger"])
+        tag = "%s %s %s" % (a["kind"], sym, usd(p))
+        if a["stop"] and p < a["stop"]:
+            self.stats["failed"].append(sym)
+            self._emit(k + ":cancel", "fail", "❌ CANCEL · " + tag,
+                       "Broke the stop %s before triggering. Idea is dead: cancel any buy order. Don't buy it." % usd(a["stop"]), 4, ["x"])
+            return True
+        vw = s.get("vwap")
+        if vw and p < vw * 0.995 and not a.get("crossed"):
+            self.stats["failed"].append(sym)
+            self._emit(k + ":cancel", "fail", "❌ CANCEL · " + tag,
+                       "Lost VWAP %s: sellers took control. Plan cancelled: don't buy it unless I send a new READY." % usd(vw), 4, ["x"])
+            return True
+        if p >= a["trigger"]:
+            a.setdefault("crossed", now)
+            if sig == "GET READY" and now - a["crossed"] < 20:
+                return False                     # the bot is still confirming the breakout: the BUY or the NO comes next
+            if now - a["crossed"] < 6:
+                return False
+            if sig == "TOO LATE" or (s.get("max_price") and p > s["max_price"]):
+                body = "Broke %s and ran to %s, past the max price %s. DON'T CHASE. Wait for the next pullback: I'll send a new READY if it sets up." % (
+                    usd(a["trigger"]), usd(p), usd(s.get("max_price")))
+                self._emit(k + ":late", "fail", "⏭ TOO LATE · " + tag, body + "\n" + self._ind(s), 4, ["fast_forward"])
+                return True
+            why = s.get("reason") or "rules not met"
+            miss = self._misses(s)
+            body = ["Broke %s but the bot says NO: %s." % (usd(a["trigger"]), why),
+                    "DON'T BUY. If you're already in: stop %s, sell into strength." % usd(a["stop"])]
+            if miss:
+                body.append("✖ " + " · ".join(miss))
+            body.append(self._ind(s))
+            self.stats["failed"].append(sym)
+            self._emit(k + ":skip", "fail", "⛔ SKIP · " + tag, "\n".join(x for x in body if x), 4, ["no_entry"])
+            return True
+        a.pop("crossed", None)                   # fell back under the trigger: the plan is still on
+        if now - a["t"] > 1800:
+            self._emit(k + ":expired", "fail", "⌛ EXPIRED · " + tag,
+                       "Didn't break %s in 30 minutes. Forget this plan: momentum is gone. Cancel any order." % usd(a["trigger"]), 3, ["hourglass"])
+            return True
+        return False
 
     def _why_quiet(self):
         """No BUY today: say what stopped the day's biggest movers, so a quiet day is explained, not a mystery."""
@@ -396,13 +488,11 @@ class AlertManager:
             if tr:
                 self.armed.pop(sym, None)
                 self._trade_events(d, s, tr)
-            # a GET READY plan that broke down before triggering: nobody bought, just cancel the order
+            # every plan we alerted on gets a final word (SKIP / TOO LATE / CANCEL / EXPIRED); a BUY clears it above
             a = self.armed.get(sym)
-            if a and s["price"] < a["stop"]:
+            if a and not tr and sig not in ("BUY NOW", "BUY HALF") and self._resolve(d, s, a):
                 self.armed.pop(sym, None)
-                self.stats["failed"].append(sym)
-                self._emit("%s:%s:cancel:%s" % (d, sym, a["trigger"]), "fail", "CANCEL PLAN · %s %s" % (sym, usd(s["price"])),
-                           "Broke %s before triggering. Cancel the buy order." % usd(a["stop"]), 3, ["x"])
+                self.ready_seen.pop(sym, None)
                 continue
             if not s.get("entry"):
                 self.ready_seen.pop(sym, None)
@@ -422,13 +512,18 @@ class AlertManager:
                     continue          # same idea alerted in the last 10 minutes
                 if self._emit("%s:%s:ready:%s" % (d, sym, s["trigger"]), "ready", self._title(s), self._body(s, mood), 4, ["yellow_circle"]):
                     self.last_by_sym[sym] = ("ready", s["trigger"], time.time())
-                    self.armed[sym] = dict(stop=s["stop"], trigger=s["trigger"])
+                    self.armed[sym] = dict(stop=s["stop"], trigger=s["trigger"], t=time.time(), kind="READY")
                     self.stats["ready"].append(sym)
             else:
                 self.ready_seen.pop(sym, None)
         for sym in list(self.ready_seen):
             if sym not in seen:
                 self.ready_seen.pop(sym, None)
+        for sym, a in list(self.armed.items()):      # dropped off the scanner list: still say it's over
+            if sym not in seen and time.time() - a["t"] > 1800:
+                self.armed.pop(sym, None)
+                self._emit("%s:%s:%s:%s:expired" % (d, sym, a["kind"].lower(), a["trigger"]), "fail", "⌛ EXPIRED · %s %s" % (a["kind"], sym),
+                           "Fell off the scanner and never broke %s. Forget this plan, cancel any order." % usd(a["trigger"]), 3, ["hourglass"])
 
     def _trade_events(self, d, s, tr):
         """Follow-up alerts for a BUY we sent: sell half, exit, target. Each is sent once."""
@@ -484,6 +579,9 @@ class AlertManager:
         warn = [t[1] for t in s.get("tips") or [] if t[0] in ("bad", "warn")][:2]
         if warn:
             L.append("⚠ " + " · ".join(warn))
+        ind = AlertManager._ind(s)
+        if ind:
+            L.append(ind)
         if s.get("exec_line"):
             L.append("💧 " + s["exec_line"])
         if s.get("book_line"):
@@ -501,4 +599,8 @@ class AlertManager:
                 datetime.fromtimestamp(s["fired"], C.NY).strftime("%H:%M:%S"),
                 datetime.fromtimestamp(now, C.NY).strftime("%H:%M:%S"), max(0, round(now - s["fired"])),
                 "Schwab live tape" if s.get("px_src") == "schwab" else "polled"))
+        if s["signal"] == "GET READY":
+            L.append("➡ Set an alert at %s. Don't buy before. Next message: BUY, SKIP (+why) or CANCEL." % usd(s.get("trigger") or e))
+        else:
+            L.append("➡ Limit buy ≤ %s, stop %s NOW. I'll tell you SELL HALF / EXIT." % (usd(s["max_price"]), usd(st)))
         return "\n".join(L)

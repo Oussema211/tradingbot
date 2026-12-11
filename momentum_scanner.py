@@ -671,7 +671,11 @@ def analyze(inp, now, window_open, mood=None):
     # The plan stays frozen until it triggers, breaks its stop, or the lock runs out (then a fresh pattern may replace it).
     locked = bool(st and st.get("locked") and "fired" not in st and p >= st.get("lock_stop", st["stop"])
                   and time.time() - st["locked"] < C.PLAN_LOCK_SEC)
-    if det and not locked:
+    # a plan that has FIRED keeps its trigger while the price holds above it: otherwise the breakout candle itself is seen
+    # as a new pattern, a higher trigger replaces the fired one during the 5-second confirmation, and no BUY ever comes
+    # (live on 2026-12-07 VEEA's trigger chased the price 8.77 -> 8.90 -> 9.47 -> 9.51 and never fired).
+    holding = bool(st and "fired" in st and p >= st["trigger"] and time.time() - st["fired"] <= 300)
+    if det and not locked and not holding:
         # count how many scans in a row the SAME pattern (same trigger) is seen: one-scan flickers are not setups
         same = st and "fired" not in st and abs(st["trigger"] - det["trigger"]) / det["trigger"] < 0.01
         STATE[s] = dict(det, since=st["since"] if same else time.time(), seen=st.get("seen", 1) + 1 if same else 1)
@@ -1021,6 +1025,11 @@ def analyze(inp, now, window_open, mood=None):
     cv = conviction(dict(sym=s, pv_score=PV["score"], pv_grade=PV["grade"], penalty=penalty, allowed=allowed, bt=bt, hs=hs,
                          press=press, tf5=tf5, rv15=rv15, room_r=room_r, plan=plan, late=late_morning, mood=mood, ex=ex,
                          blocked=real_blocks[0] if real_blocks else None))
+    # a LOW-conviction setup is not a trade, however clean the pattern looks; a falling market raises the bar
+    weak_mkt = bool(mood and mood.get("tone") == "bad")
+    need_cv = C.MIN_CONVICTION + (C.WEAK_MARKET_EXTRA if weak_mkt else 0)
+    if C.MIN_CONVICTION > 0 and sig in ("GET READY", "BUY NOW", "BUY HALF") and cv["score"] < need_cv:
+        sig, reason = "WAIT", "conviction %d/100 is under %d%s" % (cv["score"], need_cv, " (weak market)" if weak_mkt else "")
     size = "full" if cv["score"] >= C.FULL_SIZE_MIN and not ex["half"] else "half"   # unverified spread = half size
     if sig == "BUY NOW" and size == "half":
         sig = "BUY HALF"           # it qualifies, but the evidence is thinner: same plan, half the shares
@@ -1187,7 +1196,7 @@ def analyze(inp, now, window_open, mood=None):
                                                "mcap", "hi52", "lo52", "float", "float_src", "shares", "short_pct", "short_ratio",
                                                "inst_pct", "insider_pct", "earnings", "avg10")},
                 rules=R, news=news_all, news_kind=kind, explain=explain, conviction=cv["score"], verdict=verdict, execution=ex, exec_line=EXE.line(ex),
-                press=None if press is None else round(press, 2), tf5=tf5, day_range=round(day_range, 1), atr_pct=round(atr_pct, 2),
+                press=None if press is None else round(press, 2), tf5=tf5, macd=mac, day_range=round(day_range, 1), atr_pct=round(atr_pct, 2),
                 lod=round(lod, 2), ext_vwap=None if ext is None else round(ext, 1), risk_pct=None if risk_pct is None else round(risk_pct, 1),
                 pm_high=round(max(pm), 2) if pm else None, prev_high=daily[-1]["h"] if daily else None,
                 prev_close=inp.get("prev_close"),
@@ -1999,6 +2008,22 @@ def test_alert():
         print("  %-9s %s" % (name, "OK, check your phone" if not err else "FAILED: " + err))
     sys.exit(0 if all(e is None for _, e in res) else 1)
 
+def keep_awake():
+    """Windows: stop the PC from going back to sleep while the desk runs (the scheduled task only WAKES it; without this
+    the normal sleep timer put it back to sleep mid-window). Released automatically when the process exits."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        if ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED):
+            log.info("Keeping the PC awake while the desk runs (sleep allowed again when it exits).")
+        else:
+            log.warning("Could not stop the PC from sleeping: it may sleep during the trading window.")
+    except Exception as e:
+        log.warning("Could not stop the PC from sleeping: %s", e)
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -2020,6 +2045,7 @@ def main():
         log.info("Started after RUN_UNTIL %s New York: nothing to do.", C.RUN_UNTIL.strftime("%H:%M"))
         return
     log.info("MOMENTUM DESK starting (%s)", "DEMO - fake data" if DEMO else "LIVE market data, feed=" + FEED)
+    keep_awake()
     load_setup_hist()
     load_setup_stats()
     try:
